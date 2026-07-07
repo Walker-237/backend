@@ -37,6 +37,8 @@ public class AifClient {
     /** Le ping a un budget de temps court pour ne pas bloquer la barre de statut. */
     private static final Duration PING_TIMEOUT = Duration.ofSeconds(4);
 
+    private static final String CONTENT_TYPE_JSON = "application/json";
+
     private final AppProperties props;
     private final HttpClient http;
     /** Etat courant de la connexion AIF, mis a jour a chaque ping. */
@@ -67,7 +69,7 @@ public class AifClient {
         try {
             HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(base))
                     .timeout(PING_TIMEOUT)
-                    .header("Accept", "application/json")
+                    .header("Accept", CONTENT_TYPE_JSON)
                     .GET();
             String login = props.getAifLogin();
             String password = props.getAifPassword();
@@ -117,8 +119,8 @@ public class AifClient {
         String url = base.endsWith("/") ? base + path : base + "/" + path;
         HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(url))
                 .timeout(TIMEOUT)
-                .header("Accept", "application/json")
-                .header("Content-Type", "application/json")
+                .header("Accept", CONTENT_TYPE_JSON)
+                .header("Content-Type", CONTENT_TYPE_JSON)
                 .GET();
 
         String login = props.getAifLogin();
@@ -150,8 +152,7 @@ public class AifClient {
             throw new AifUnavailableException("AIF HTTP " + code);
         } catch (java.io.IOException | InterruptedException e) {
             if (e instanceof InterruptedException) Thread.currentThread().interrupt();
-            log.warn("AIF injoignable ({}) — degradation gracieuse.", e.getMessage());
-            throw new AifUnavailableException("AIF injoignable", e);
+            throw new AifUnavailableException("AIF injoignable (" + e.getMessage() + ")", e);
         }
     }
 
@@ -170,9 +171,24 @@ public class AifClient {
                 SSLContext ctx = SSLContext.getInstance("TLS");
                 ctx.init(null, new TrustManager[]{
                         new X509TrustManager() {
-                            @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
-                            @Override public void checkClientTrusted(X509Certificate[] c, String a) {}
-                            @Override public void checkServerTrusted(X509Certificate[] c, String a) {}
+                            @Override
+                            public X509Certificate[] getAcceptedIssuers() {
+                                return new X509Certificate[0];
+                            }
+
+                            @Override
+                            public void checkClientTrusted(X509Certificate[] c, String a) {
+                                // Intentionnellement vide : mode trust-all pour le serveur AIF interne
+                                // qui presente un certificat auto-signe (cf. CSFT §INT-CB01).
+                                // A remplacer par une validation reelle (trust-store) en production.
+                            }
+
+                            @Override
+                            public void checkServerTrusted(X509Certificate[] c, String a) {
+                                // Intentionnellement vide : mode trust-all pour le serveur AIF interne
+                                // qui presente un certificat auto-signe (cf. CSFT §INT-CB01).
+                                // A remplacer par une validation reelle (trust-store) en production.
+                            }
                         }
                 }, new SecureRandom());
                 b.sslContext(ctx);
