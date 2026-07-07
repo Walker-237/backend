@@ -3,7 +3,6 @@ package cm.afriland.titres.web;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -17,7 +16,6 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
-
 import cm.afriland.titres.audit.AuditService;
 import cm.afriland.titres.dto.UserProfile;
 import cm.afriland.titres.dto.UserRow;
@@ -41,17 +39,28 @@ import jakarta.validation.constraints.Size;
 @RequestMapping("/api/v1/users")
 public class UserController {
 
-    private static final Set<String> ROLES = Set.of("CLIENT_PP", "CLIENT_PM", "AGENT",
-            "SUPERVISEUR", "ADMIN");
-    private static final String INTERNAL_ROLES = "('AGENT','SUPERVISEUR','ADMIN')";
+    private static final String ROLE_CLIENT_PP = "CLIENT_PP";
+    private static final String ROLE_CLIENT_PM = "CLIENT_PM";
+    private static final String ROLE_AGENT = "AGENT";
+    private static final String ROLE_SUPERVISEUR = "SUPERVISEUR";
+    private static final String ROLE_ADMIN = "ADMIN";
+
+    private static final Set<String> ROLES =
+            Set.of(ROLE_CLIENT_PP, ROLE_CLIENT_PM, ROLE_AGENT, ROLE_SUPERVISEUR, ROLE_ADMIN);
+
+    private static final String INTERNAL_ROLES =
+            "('" + ROLE_AGENT + "','" + ROLE_SUPERVISEUR + "','" + ROLE_ADMIN + "')";
+
+    private static final String SELECT_PREFIX = "SELECT ";
+    private static final String FROM_USERS_WHERE_ID = " FROM users WHERE id = ?";
+    private static final String ERR_COMPTE_INTROUVABLE = "Compte introuvable.";
 
     private final JdbcTemplate jdbc;
     private final PasswordService password;
     private final AuditService audit;
     private final cm.afriland.titres.security.SecretCipher cipher;
 
-    public UserController(JdbcTemplate jdbc, PasswordService password, AuditService audit,
-                          cm.afriland.titres.security.SecretCipher cipher) {
+    public UserController(JdbcTemplate jdbc, PasswordService password, AuditService audit, cm.afriland.titres.security.SecretCipher cipher) {
         this.cipher = cipher;
         this.jdbc = jdbc;
         this.password = password;
@@ -79,39 +88,35 @@ public class UserController {
 
     /** {@code GET /users} — liste des acteurs internes (USER_MANAGE). */
     @GetMapping
-    public PageResponse<UserProfile> list(AuthUser user,
-                                          @RequestParam(required = false) Integer page,
-                                          @RequestParam(required = false) Integer size) {
+    public PageResponse<UserProfile> list(AuthUser user, @RequestParam(required = false) Integer page, @RequestParam(required = false) Integer size) {
         user.require(Permission.USER_MANAGE);
         Pagination pg = Pagination.of(page, size);
-
         List<UserProfile> data = jdbc.query(
-                        "SELECT " + UserRow.COLUMNS + " FROM users WHERE role IN " + INTERNAL_ROLES
+                        SELECT_PREFIX + UserRow.COLUMNS + " FROM users WHERE role IN " + INTERNAL_ROLES
                                 + " ORDER BY nom, prenom LIMIT ? OFFSET ?",
                         UserRow.MAPPER, pg.limit(), pg.offset())
                 .stream().map(UserRow::toProfile).toList();
-
         long total = jdbc.queryForObject(
-                "SELECT count(*) FROM users WHERE role IN " + INTERNAL_ROLES, Long.class);
+                SELECT_PREFIX + "count(*) FROM users WHERE role IN " + INTERNAL_ROLES,
+                Long.class);
         return pg.build(data, total);
     }
 
     /** {@code POST /users} — creation d'un compte (USER_MANAGE, anti-elevation de privileges). */
     @PostMapping
-    public ResponseEntity<UserProfile> create(AuthUser creator, ClientIp ip,
-                                              @Valid @RequestBody CreateUserRequest req) {
+    public ResponseEntity<UserProfile> create(AuthUser creator, ClientIp ip, @Valid @RequestBody CreateUserRequest req) {
         creator.require(Permission.USER_MANAGE);
-
         String role = req.role().trim().toUpperCase();
         ApiException.ensure(ROLES.contains(role), "rôle invalide");
 
         // Un agent ne peut pas creer de comptes a privileges superieurs aux siens.
         Set<String> allowed = switch (creator.role()) {
-            case "ADMIN" -> ROLES;
-            case "SUPERVISEUR" -> Set.of("CLIENT_PP", "CLIENT_PM", "AGENT", "SUPERVISEUR");
-            case "AGENT" -> Set.of("CLIENT_PP", "CLIENT_PM", "AGENT");
+            case ROLE_ADMIN -> ROLES;
+            case ROLE_SUPERVISEUR -> Set.of(ROLE_CLIENT_PP, ROLE_CLIENT_PM, ROLE_AGENT, ROLE_SUPERVISEUR);
+            case ROLE_AGENT -> Set.of(ROLE_CLIENT_PP, ROLE_CLIENT_PM, ROLE_AGENT);
             default -> Set.of();
         };
+
         if (!allowed.contains(role)) {
             throw ApiException.forbidden(
                     "Vous n'êtes pas habilité à créer un compte avec ce rôle.");
@@ -125,11 +130,11 @@ public class UserController {
         // passe initial est conserve chiffre (consultable par le back-office tant
         // qu'il n'a pas ete change).
         UserRow row = jdbc.queryForObject(
-                "INSERT INTO users (email, password_hash, role, nom, prenom, compte_titres, "
-                        + "compte_especes, must_change_password, initial_password_enc) "
-                        + "VALUES (?,?,?,?,?,?,?, TRUE, ?) RETURNING " + UserRow.COLUMNS,
-                UserRow.MAPPER, email, hash, role, req.nom().trim(),
-                trimToNull(req.prenom()), trimToNull(req.compteTitres()), trimToNull(req.compteEspeces()),
+                "INSERT INTO users (email, password_hash, role, nom, prenom, compte_titres, " +
+                        "compte_especes, must_change_password, initial_password_enc) " +
+                        "VALUES (?,?,?,?,?,?,?, TRUE, ?) RETURNING " + UserRow.COLUMNS,
+                UserRow.MAPPER, email, hash, role, req.nom().trim(), trimToNull(req.prenom()),
+                trimToNull(req.compteTitres()), trimToNull(req.compteEspeces()),
                 cipher.encrypt(req.password()));
 
         audit.log(creator.id().toString(), "CREATION_COMPTE", AuditService.SUCCES, email, ip.value());
@@ -142,38 +147,37 @@ public class UserController {
      * sien, ni celui d'autrui) : seul l'ADMIN en a le droit.
      */
     @PatchMapping("/{id}")
-    public UserProfile update(AuthUser admin, ClientIp ip, @PathVariable UUID id,
-                              @Valid @RequestBody UpdateUserRequest req) {
-        if (!"ADMIN".equals(admin.role())) {
+    public UserProfile update(AuthUser admin, ClientIp ip, @PathVariable UUID id, @Valid @RequestBody UpdateUserRequest req) {
+        if (!ROLE_ADMIN.equals(admin.role())) {
             throw ApiException.forbidden(
                     "Seul un administrateur peut modifier un profil utilisateur.");
         }
+
         if (req.statut() != null) {
-            ApiException.ensure("ACTIF".equals(req.statut()) || "SUSPENDU".equals(req.statut()),
-                    "statut invalide (ACTIF ou SUSPENDU)");
+            ApiException.ensure("ACTIF".equals(req.statut()) || "SUSPENDU".equals(req.statut()), "statut invalide (ACTIF ou SUSPENDU)");
         }
 
         UserRow current = jdbc.query(
-                        "SELECT " + UserRow.COLUMNS + " FROM users WHERE id = ?", UserRow.MAPPER, id)
+                        SELECT_PREFIX + UserRow.COLUMNS + FROM_USERS_WHERE_ID,
+                        UserRow.MAPPER, id)
                 .stream().findFirst()
-                .orElseThrow(() -> ApiException.notFound("Compte introuvable."));
+                .orElseThrow(() -> ApiException.notFound(ERR_COMPTE_INTROUVABLE));
 
         String nom = req.nom() != null ? req.nom().trim() : current.nom();
         String prenom = req.prenom() != null ? req.prenom().trim() : current.prenom();
         String email = req.email() != null ? req.email().trim().toLowerCase() : current.email();
         String statut = req.statut() != null ? req.statut() : current.statut();
         String compteTitres = req.compteTitres() != null ? req.compteTitres() : current.compteTitres();
-        String compteEspeces = req.compteEspeces() != null
-                ? req.compteEspeces() : current.compteEspeces();
+        String compteEspeces = req.compteEspeces() != null ? req.compteEspeces() : current.compteEspeces();
 
-        jdbc.update("UPDATE users SET nom=?, prenom=?, email=?, statut=?, compte_titres=?, "
-                        + "compte_especes=?, updated_at=now() WHERE id=?",
-                nom, prenom, email, statut, compteTitres, compteEspeces, id);
+        jdbc.update("UPDATE users SET nom=?, prenom=?, email=?, statut=?, compte_titres=?, " +
+                "compte_especes=?, updated_at=now() WHERE id=?", nom, prenom, email, statut, compteTitres, compteEspeces, id);
 
         UserRow updated = jdbc.queryForObject(
-                "SELECT " + UserRow.COLUMNS + " FROM users WHERE id = ?", UserRow.MAPPER, id);
-        audit.log(admin.id().toString(), "MODIFICATION_COMPTE", AuditService.SUCCES,
-                updated.email(), ip.value());
+                SELECT_PREFIX + UserRow.COLUMNS + FROM_USERS_WHERE_ID,
+                UserRow.MAPPER, id);
+
+        audit.log(admin.id().toString(), "MODIFICATION_COMPTE", AuditService.SUCCES, updated.email(), ip.value());
         return updated.toProfile();
     }
 
@@ -190,31 +194,32 @@ public class UserController {
      * Le mot de passe en clair est renvoyé une seule fois pour être communiqué.
      */
     @PostMapping("/{id}/reset-password")
-    public java.util.Map<String, Object> resetPassword(AuthUser admin, ClientIp ip,
-                                                        @PathVariable UUID id,
-                                                        @RequestBody(required = false) ResetPasswordRequest req) {
-        if (!"ADMIN".equals(admin.role())) {
+    public java.util.Map<String, Object> resetPassword(AuthUser admin, ClientIp ip, @PathVariable UUID id, @RequestBody(required = false) ResetPasswordRequest req) {
+        if (!ROLE_ADMIN.equals(admin.role())) {
             throw ApiException.forbidden(
                     "Seul un administrateur peut réinitialiser un mot de passe.");
         }
+
         UserRow target = jdbc.query(
-                        "SELECT " + UserRow.COLUMNS + " FROM users WHERE id = ?", UserRow.MAPPER, id)
+                        SELECT_PREFIX + UserRow.COLUMNS + FROM_USERS_WHERE_ID,
+                        UserRow.MAPPER, id)
                 .stream().findFirst()
-                .orElseThrow(() -> ApiException.notFound("Compte introuvable."));
+                .orElseThrow(() -> ApiException.notFound(ERR_COMPTE_INTROUVABLE));
 
         String chosen = req == null ? null : trimToNull(req.password());
         if (chosen != null) {
-            ApiException.ensure(chosen.length() >= 8,
-                    "Le mot de passe doit comporter au moins 8 caractères.");
+            ApiException.ensure(chosen.length() >= 8, "Le mot de passe doit comporter au moins 8 caractères.");
         }
+
         String newPassword = chosen != null ? chosen : Tokens.generatePassword();
-        jdbc.update("UPDATE users SET password_hash = ?, must_change_password = TRUE, "
-                + "initial_password_enc = ?, updated_at = now() WHERE id = ?",
+
+        jdbc.update("UPDATE users SET password_hash = ?, must_change_password = TRUE, " +
+                        "initial_password_enc = ?, updated_at = now() WHERE id = ?",
                 password.hash(newPassword), cipher.encrypt(newPassword), id);
+
         jdbc.update("UPDATE refresh_tokens SET revoked = TRUE WHERE user_id = ?", id);
 
-        audit.log(admin.id().toString(), "REINIT_MDP_ADMIN", AuditService.SUCCES,
-                target.email(), ip.value());
+        audit.log(admin.id().toString(), "REINIT_MDP_ADMIN", AuditService.SUCCES, target.email(), ip.value());
         return java.util.Map.of("temporaryPassword", newPassword);
     }
 
@@ -227,8 +232,8 @@ public class UserController {
      */
     @GetMapping("/{id}/initial-password")
     public java.util.Map<String, Object> initialPassword(AuthUser user, @PathVariable UUID id) {
-        ApiException.ensure(user.isStaff(),
-                "Consultation reservee au back-office.");
+        ApiException.ensure(user.isStaff(), "Consultation reservee au back-office.");
+
         java.util.Map<String, Object> row = jdbc.query(
                 "SELECT must_change_password, initial_password_enc FROM users WHERE id = ?",
                 rs -> {
@@ -238,12 +243,15 @@ public class UserController {
                     m.put("enc", rs.getString("initial_password_enc"));
                     return m;
                 }, id);
+
         if (row == null) {
-            throw ApiException.notFound("Compte introuvable.");
+            throw ApiException.notFound(ERR_COMPTE_INTROUVABLE);
         }
+
         boolean must = Boolean.TRUE.equals(row.get("must"));
         String enc = (String) row.get("enc");
         String clear = (must && enc != null && !enc.isBlank()) ? safeDecrypt(enc) : null;
+
         java.util.Map<String, Object> out = new java.util.HashMap<>();
         out.put("password", clear);
         // false => déjà changé (ou indisponible) : le front masque alors l'action.
@@ -268,33 +276,36 @@ public class UserController {
      */
     @DeleteMapping("/{id}")
     public java.util.Map<String, Object> delete(AuthUser admin, ClientIp ip, @PathVariable UUID id) {
-        if (!"ADMIN".equals(admin.role())) {
+        if (!ROLE_ADMIN.equals(admin.role())) {
             throw ApiException.forbidden("Seul un administrateur peut supprimer un compte.");
         }
+
         if (admin.id().equals(id)) {
             throw ApiException.badRequest("Vous ne pouvez pas supprimer votre propre compte.");
         }
-        UserRow target = jdbc.query(
-                        "SELECT " + UserRow.COLUMNS + " FROM users WHERE id = ?", UserRow.MAPPER, id)
-                .stream().findFirst()
-                .orElseThrow(() -> ApiException.notFound("Compte introuvable."));
 
-        if ("ADMIN".equals(target.role())) {
+        UserRow target = jdbc.query(
+                        SELECT_PREFIX + UserRow.COLUMNS + FROM_USERS_WHERE_ID,
+                        UserRow.MAPPER, id)
+                .stream().findFirst()
+                .orElseThrow(() -> ApiException.notFound(ERR_COMPTE_INTROUVABLE));
+
+        if (ROLE_ADMIN.equals(target.role())) {
             Long actifs = jdbc.queryForObject(
                     "SELECT count(*) FROM users WHERE role = 'ADMIN' AND statut = 'ACTIF'", Long.class);
-            ApiException.ensure(actifs != null && actifs > 1,
-                    "Impossible de supprimer le dernier administrateur actif.");
+            ApiException.ensure(actifs != null && actifs > 1, "Impossible de supprimer le dernier administrateur actif.");
         }
+
         try {
             jdbc.update("DELETE FROM refresh_tokens WHERE user_id = ?", id);
             jdbc.update("DELETE FROM password_reset_tokens WHERE user_id = ?", id);
             jdbc.update("DELETE FROM users WHERE id = ?", id);
         } catch (DataIntegrityViolationException e) {
-            throw ApiException.conflict("Ce compte est lié à des opérations (ordres, dossier, "
-                    + "co-signataires…). Suspendez-le au lieu de le supprimer.");
+            throw ApiException.conflict("Ce compte est lié à des opérations (ordres, dossier, " +
+                    "co-signataires…). Suspendez-le au lieu de le supprimer.");
         }
-        audit.log(admin.id().toString(), "SUPPRESSION_COMPTE", AuditService.SUCCES,
-                target.email(), ip.value());
+
+        audit.log(admin.id().toString(), "SUPPRESSION_COMPTE", AuditService.SUCCES, target.email(), ip.value());
         return java.util.Map.of("deleted", true);
     }
 

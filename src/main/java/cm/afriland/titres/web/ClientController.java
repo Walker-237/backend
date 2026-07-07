@@ -1,5 +1,6 @@
 package cm.afriland.titres.web;
 
+import java.security.SecureRandom;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
@@ -12,6 +13,8 @@ import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -54,6 +57,12 @@ public class ClientController {
      *  type derive du role, statut ACTIF, date d'ouverture inconnue). */
     private static final String CLIENT_ROLES = "('CLIENT_PP','CLIENT_PM')";
 
+    /** Generateur pseudo-aleatoire cryptographiquement sur, utilise pour la
+     *  generation des numeros de compte (identifiants bancaires) afin d'eviter
+     *  toute predictibilite (Sonar java:S2245). Instance unique partagee, sans
+     *  etat sensible, reutilisation sure entre appels concurrents. */
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+
     private static final String PROFILE_SELECT = "SELECT u.id AS user_id, "
             + "COALESCE(cp.type_personne, CASE WHEN u.role = 'CLIENT_PM' THEN 'PM' ELSE 'PP' END) "
             + "  AS type_personne, "
@@ -71,6 +80,7 @@ public class ClientController {
             + "WHERE u.role IN " + CLIENT_ROLES;
 
     private final JdbcTemplate jdbc;
+    private final NamedParameterJdbcTemplate namedJdbc;
     private final PasswordService password;
     private final AuditService audit;
     private final CredentialDelivery credentials;
@@ -80,6 +90,7 @@ public class ClientController {
                             CredentialDelivery credentials,
                             cm.afriland.titres.security.SecretCipher cipher) {
         this.jdbc = jdbc;
+        this.namedJdbc = new NamedParameterJdbcTemplate(jdbc);
         this.password = password;
         this.audit = audit;
         this.credentials = credentials;
@@ -166,8 +177,6 @@ public class ClientController {
 
         long total = jdbc.queryForObject(
                 "SELECT count(*) FROM users WHERE role IN " + CLIENT_ROLES, Long.class);
-        // ORDER BY sur la raison sociale synthetisee (cf. PROFILE_SELECT),
-        // sinon les comptes sans dossier formalise ne sont pas tries.
         List<ClientDossier> data = loadDossiers(
                 PROFILE_SELECT + " ORDER BY raison_sociale LIMIT ? OFFSET ?",
                 pg.limit(), pg.offset());
@@ -235,7 +244,6 @@ public class ClientController {
         String typeCompte = (req.typeCompte() != null && !req.typeCompte().trim().isEmpty())
                 ? req.typeCompte() : "INDIVIDUEL";
 
-        // L'e-mail de connexion est celui du premier signataire.
         ReqContact first = req.signataires().get(0);
         String email = (first.email() == null ? "" : first.email().trim().toLowerCase());
         ApiException.ensure(email.contains("@"),
@@ -245,14 +253,11 @@ public class ClientController {
                 "SELECT count(*) FROM users WHERE email = ?", Long.class, email);
         ApiException.ensure(exists == 0, "un compte existe déjà avec cet e-mail");
 
-        // Champs OBLIGATOIRES uniquement : nom + téléphone du 1er signataire, et le
-        // numéro de chaque sous-compte. Tout le reste est facultatif. On échoue en
-        // 400 explicite plutôt qu'en NPE → 500 lors des .trim() ci-dessous.
         ApiException.ensure(first.nom() != null && !first.nom().trim().isEmpty(),
                 "le nom du premier signataire est requis");
         boolean firstHasPhone =
                 (first.telephonePortable() != null && !first.telephonePortable().trim().isEmpty())
-                || (first.telephoneBureau() != null && !first.telephoneBureau().trim().isEmpty());
+                        || (first.telephoneBureau() != null && !first.telephoneBureau().trim().isEmpty());
         ApiException.ensure(firstHasPhone,
                 "le numéro de téléphone du premier signataire est requis");
         for (ReqContact c : req.signataires()) {
@@ -262,12 +267,8 @@ public class ClientController {
         for (ReqSousCompte s : req.sousComptes()) {
             ApiException.ensure(s.numero() != null && !s.numero().trim().isEmpty(),
                     "le numéro de chaque sous-compte titres est requis");
-            // Le libellé est facultatif (valeur par défaut appliquée à l'insertion).
         }
 
-        // Numeros de compte uniques (verifies en base, anti-collision). Le compte
-        // titres est toujours genere ; le compte especes est soit fourni
-        // (compteEspecesLie), soit genere distinct du compte titres.
         String compteTitres = generateUniqueAccount();
         String compteEspeces = (req.compteEspecesLie() != null
                 && !req.compteEspecesLie().trim().isEmpty())
@@ -275,12 +276,9 @@ public class ClientController {
                 : generateUniqueAccount(compteTitres);
         long solde = Math.max(0, req.soldeEspecesInitial() == null ? 0 : req.soldeEspecesInitial());
 
-        // Mot de passe initial genere aleatoirement (jamais code en dur) : il est
-        // transmis au client par e-mail/SMS puis devra etre change a la 1re connexion.
         String motDePasseInitial = Tokens.generatePassword();
         String passwordHash = password.hash(motDePasseInitial);
 
-        // Telephone du titulaire (premier signataire) — sert au canal SMS.
         String telephone = first.telephonePortable() != null && !first.telephonePortable().isBlank()
                 ? first.telephonePortable().trim()
                 : (first.telephoneBureau() != null ? first.telephoneBureau().trim() : null);
@@ -350,18 +348,14 @@ public class ClientController {
                     trimToNull(s.observations()), i);
         }
 
-        // Compte JOINT : chaque co-signataire au-dela du 1er (qui est le titulaire
-        // principal/login) recoit SON propre login, rattache au meme compte-titres
-        // via account_holder_id — pour la tracabilite et la double signature des
-        // ordres. Ses identifiants provisoires lui sont envoyes par e-mail.
         if ("JOINT".equals(typeCompte) || "INDIVIS".equals(typeCompte)) {
             for (int i = 1; i < signataires.size(); i++) {
                 ReqContact cs = signataires.get(i);
                 String csEmail = cs.email() == null ? "" : cs.email().trim().toLowerCase();
-                if (!csEmail.contains("@")) continue;        // pas d'e-mail -> pas de login
+                if (!csEmail.contains("@")) continue;
                 Long taken = jdbc.queryForObject("SELECT count(*) FROM users WHERE email = ?",
                         Long.class, csEmail);
-                if (taken != null && taken > 0) continue;     // e-mail deja utilise -> ignore
+                if (taken != null && taken > 0) continue;
                 String csPwd = Tokens.generatePassword();
                 String csTel = cs.telephonePortable() != null && !cs.telephonePortable().isBlank()
                         ? cs.telephonePortable().trim()
@@ -381,7 +375,6 @@ public class ClientController {
         audit.log(creator.id().toString(), "CREATION_CLIENT_" + typePersonne,
                 AuditService.SUCCES, email, ip.value());
 
-        // Transmission du mot de passe provisoire au client (e-mail + SMS prepare).
         String nomComplet = prenom != null ? nom + " " + prenom : nom;
         credentials.sendInitialPassword(email, telephone, nomComplet, motDePasseInitial, true);
 
@@ -392,20 +385,6 @@ public class ClientController {
         return ResponseEntity.status(HttpStatus.CREATED).body(dossier);
     }
 
-    // --- Requete de mise a jour (champs partiels : null = inchange) ---
-
-    record UpdateClientRequest(String raisonSociale, String rccm, String categorie,
-                               String typeCompte, String statut, String telephone,
-                               String email, String compteTitres, String compteEspecesLie,
-                               ReqAdresse adresse, List<ReqContact> signataires,
-                               List<ReqSousCompte> sousComptes) {
-    }
-
-    /**
-     * {@code PATCH /clients/:id} — met a jour le dossier d'un client (CLIENT_MANAGE).
-     * Champs absents/null = inchanges. {@code signataires}/{@code sousComptes} :
-     * quand fournis (non null), REMPLACENT integralement la collection existante.
-     */
     @PatchMapping("/{id}")
     @Transactional
     public ClientDossier updateClient(AuthUser user, ClientIp ip, @PathVariable UUID id,
@@ -427,7 +406,6 @@ public class ClientController {
             ApiException.ensure(Set.of("ACTIF", "BLOQUE", "SUSPENDU", "CLOTURE").contains(compteStatut),
                     "statut invalide (ACTIF, BLOQUE, SUSPENDU ou CLOTURE)");
         }
-        // users.statut n'accepte que ACTIF/SUSPENDU : ACTIF reste ACTIF, tout le reste suspend l'acces.
         String usersStatut = compteStatut == null ? null : ("ACTIF".equals(compteStatut) ? "ACTIF" : "SUSPENDU");
 
         String email = normalizeNewEmail(req.email(), id);
@@ -436,7 +414,6 @@ public class ClientController {
         String rccm = trimToNull(req.rccm());
         String typeCompte = trimToNull(req.typeCompte());
 
-        // Numeros de compte : uniques en base (ni titres ni especes d'un autre compte).
         String compteTitres = trimToNull(req.compteTitres());
         if (compteTitres != null) {
             ensureAccountFree(compteTitres, id, "ce numéro de compte-titres est déjà utilisé");
@@ -446,9 +423,6 @@ public class ClientController {
             ensureAccountFree(compteEspeces, id, "ce numéro de compte espèces est déjà utilisé");
         }
 
-        // Signataires (si fournis) : le 1er pilote le compte de connexion (e-mail,
-        // telephone, nom/prenom pour une PP). Le 1er signataire prime sur les
-        // champs telephone/email de premier niveau.
         List<ReqContact> sigs = req.signataires();
         String nomEff = pm ? raisonSociale : null;
         String prenomEff = null;
@@ -471,7 +445,6 @@ public class ClientController {
             }
         }
 
-        // Sous-comptes (si fournis) : chaque ligne doit avoir un numero.
         List<ReqSousCompte> scs = req.sousComptes();
         if (scs != null) {
             ApiException.ensure(!scs.isEmpty(), "au moins un sous-compte titres requis");
@@ -481,15 +454,12 @@ public class ClientController {
             }
         }
 
-        // 1) Profil (cree s'il manque, puis maj partielle des champs fournis).
         ensureProfileRow(id);
         jdbc.update("UPDATE client_profiles SET raison_sociale = COALESCE(?, raison_sociale), "
                         + "rccm = COALESCE(?, rccm), compte_statut = COALESCE(?, compte_statut) "
                         + "WHERE user_id = ?",
                 raisonSociale, rccm, compteStatut, id);
 
-        // 2) Compte utilisateur (categorie, type, telephone, e-mail de connexion,
-        //    statut, numeros de compte, nom/prenom affiches).
         jdbc.update("UPDATE users SET categorie = COALESCE(?, categorie), "
                         + "type_compte = COALESCE(?, type_compte), telephone = COALESCE(?, telephone), "
                         + "email = COALESCE(?, email), statut = COALESCE(?, statut), "
@@ -500,8 +470,6 @@ public class ClientController {
                 categorie, typeCompte, telephone, email, usersStatut, compteTitres, compteEspeces,
                 nomEff, prenomEff, id);
 
-        // 3) Signataires : remplacement integral si fournis, sinon maj du contact
-        //    principal (ordre 0) avec le telephone/e-mail de premier niveau.
         if (sigs != null) {
             jdbc.update("DELETE FROM client_contacts WHERE user_id = ?", id);
             for (int i = 0; i < sigs.size(); i++) {
@@ -521,7 +489,6 @@ public class ClientController {
                     telephone, email, id);
         }
 
-        // 4) Sous-comptes titres : remplacement integral si fournis.
         if (scs != null) {
             jdbc.update("DELETE FROM sous_comptes_titres WHERE user_id = ?", id);
             for (int i = 0; i < scs.size(); i++) {
@@ -546,7 +513,6 @@ public class ClientController {
             }
         }
 
-        // 5) Adresse principale (ordre 0) : upsert si une rue est fournie.
         ReqAdresse a = req.adresse();
         if (a != null && a.rue() != null && !a.rue().trim().isEmpty()) {
             String ville = a.ville() != null ? a.ville().trim() : "";
@@ -567,12 +533,6 @@ public class ClientController {
                 .orElseThrow(() -> new IllegalStateException("dossier introuvable après mise à jour"));
     }
 
-    /**
-     * {@code DELETE /clients/:id} — desactive (clot) un client : compte suspendu,
-     * dossier clos (CLOTURE). Reversible (re-passer le statut a ACTIF via PATCH).
-     * L'historique (ordres, positions, documents) est integralement conserve.
-     * (CLIENT_MANAGE)
-     */
     @DeleteMapping("/{id}")
     @Transactional
     public ClientDossier deactivateClient(AuthUser user, ClientIp ip, @PathVariable UUID id) {
@@ -591,8 +551,6 @@ public class ClientController {
 
     // ───────────────────────────── Helpers ──────────────────────────────────
 
-    /** Normalise un nouvel e-mail (trim/minuscule), valide le format et l'unicite ;
-     *  renvoie null si vide/absent (= inchange). */
     private String normalizeNewEmail(String raw, UUID excludeId) {
         String e = raw == null ? null : raw.trim().toLowerCase();
         if (e == null || e.isEmpty()) return null;
@@ -603,7 +561,6 @@ public class ClientController {
         return e;
     }
 
-    /** Verifie qu'un numero de compte n'est pas deja utilise (titres ou especes) par un autre compte. */
     private void ensureAccountFree(String numero, UUID excludeId, String message) {
         Long taken = jdbc.queryForObject(
                 "SELECT count(*) FROM users WHERE (compte_titres = ? OR compte_especes = ?) AND id <> ?",
@@ -611,28 +568,27 @@ public class ClientController {
         ApiException.ensure(taken != null && taken == 0, message);
     }
 
-    /** Cree une ligne client_profiles minimale si absente (clients sans dossier formalise). */
     private void ensureProfileRow(UUID id) {
         jdbc.update("INSERT INTO client_profiles (user_id, type_personne, raison_sociale, compte_statut) "
-                        + "SELECT id, CASE WHEN role = 'CLIENT_PM' THEN 'PM' ELSE 'PP' END, "
-                        + "COALESCE(NULLIF(trim(coalesce(nom,'') || ' ' || coalesce(prenom,'')), ''), email), "
-                        + "'ACTIF' FROM users WHERE id = ? ON CONFLICT (user_id) DO NOTHING", id);
+                + "SELECT id, CASE WHEN role = 'CLIENT_PM' THEN 'PM' ELSE 'PP' END, "
+                + "COALESCE(NULLIF(trim(coalesce(nom,'') || ' ' || coalesce(prenom,'')), ''), email), "
+                + "'ACTIF' FROM users WHERE id = ? ON CONFLICT (user_id) DO NOTHING", id);
     }
 
     /**
-     * Genere un numero de compte ("037 10001 NNNNNNNNNNN") garanti unique en base
-     * — il ne doit apparaitre ni en compte_titres ni en compte_especes — et
-     * distinct des numeros deja choisis dans le meme onboarding. Remplace l'ancien
-     * derive de l'horodatage, qui pouvait collisionner silencieusement.
+     * Genere un numero de compte au format "037 10001 NNNNNNNNNNN" (11 chiffres
+     * aleatoires), verifie unique en base parmi compte_titres/compte_especes.
+     * Utilise SecureRandom (et non ThreadLocalRandom) car un numero de compte
+     * bancaire est un identifiant sensible : sa predictibilite doit etre evitee
+     * meme si ce n'est pas, a proprement parler, un secret d'authentification
+     * (Sonar java:S2245).
      */
     private String generateUniqueAccount(String... avoid) {
         java.util.Set<String> taboo = java.util.Set.of(avoid);
         for (int i = 0; i < 25; i++) {
-            long n = java.util.concurrent.ThreadLocalRandom.current().nextLong(0, 100_000_000_000L);
+            long n = SECURE_RANDOM.nextLong(100_000_000_000L);
             String candidate = String.format("037 10001 %011d", n);
-            if (taboo.contains(candidate)) {
-                continue;
-            }
+            if (taboo.contains(candidate)) continue;
             Long exists = jdbc.queryForObject(
                     "SELECT count(*) FROM users WHERE compte_titres = ? OR compte_especes = ?",
                     Long.class, candidate, candidate);
@@ -643,13 +599,7 @@ public class ClientController {
         throw new IllegalStateException("Impossible de générer un numéro de compte unique.");
     }
 
-    /**
-     * Charge une page de dossiers (profils + enfants groupes) en se limitant
-     * aux user_ids resultant du SELECT de premier niveau, afin que la
-     * pagination s'applique aussi aux requetes d'enfants.
-     */
     private List<ClientDossier> loadDossiers(String profileSql, Object... profileArgs) {
-        // 1) Charge la page de profils.
         List<Object[]> rows = jdbc.query(profileSql, (rs, n) -> new Object[]{
                 rs.getObject("user_id", UUID.class),
                 rs.getString("type_personne"),
@@ -671,26 +621,31 @@ public class ClientController {
             return List.of();
         }
 
-        // 2) Charge les enfants restreints aux user_ids de la page courante.
         List<UUID> ids = rows.stream().map(r -> (UUID) r[0]).toList();
-        String placeholders = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
-        Object[] idArgs = ids.toArray();
+        Map<String, Object> params = Map.of("userIds", ids);
 
         Map<UUID, List<AdresseDto>> adresses = new HashMap<>();
-        jdbc.query("SELECT user_id, type, residence, rue, code_postal, ville, pays "
-                + "FROM client_adresses WHERE user_id IN (" + placeholders + ") "
-                + "ORDER BY user_id, ordre", rs -> {
+        namedJdbc.query("""
+                SELECT user_id, type, residence, rue, code_postal, ville, pays 
+                FROM client_adresses 
+                WHERE user_id IN (:userIds) 
+                ORDER BY user_id, ordre
+                """, new MapSqlParameterSource(params), rs -> {
             adresses.computeIfAbsent(rs.getObject("user_id", UUID.class), k -> new ArrayList<>())
                     .add(new AdresseDto(rs.getString("type"), rs.getString("residence"),
                             rs.getString("rue"), rs.getString("code_postal"), rs.getString("ville"),
                             rs.getString("pays")));
-        }, idArgs);
+        });
 
         Map<UUID, List<ContactDto>> contacts = new HashMap<>();
-        jdbc.query("SELECT id, user_id, type, nom, prenom, civilite, fonction, telephone_portable, "
-                + "telephone_domicile, telephone_bureau, email, whatsapp, piece_identite, numero_piece, "
-                + "date_validite_piece, lien_parente FROM client_contacts "
-                + "WHERE user_id IN (" + placeholders + ") ORDER BY user_id, ordre", rs -> {
+        namedJdbc.query("""
+                SELECT id, user_id, type, nom, prenom, civilite, fonction, telephone_portable, 
+                       telephone_domicile, telephone_bureau, email, whatsapp, piece_identite, 
+                       numero_piece, date_validite_piece, lien_parente 
+                FROM client_contacts 
+                WHERE user_id IN (:userIds) 
+                ORDER BY user_id, ordre
+                """, new MapSqlParameterSource(params), rs -> {
             contacts.computeIfAbsent(rs.getObject("user_id", UUID.class), k -> new ArrayList<>())
                     .add(new ContactDto(rs.getObject("id", UUID.class), rs.getString("type"),
                             rs.getString("nom"), rs.getString("prenom"), rs.getString("civilite"),
@@ -699,21 +654,24 @@ public class ClientController {
                             rs.getString("email"), rs.getString("whatsapp"),
                             rs.getString("piece_identite"), rs.getString("numero_piece"),
                             rs.getString("date_validite_piece"), rs.getString("lien_parente")));
-        }, idArgs);
+        });
 
         Map<UUID, List<SousCompteDto>> sousComptes = new HashMap<>();
-        jdbc.query("SELECT id, user_id, numero, libelle, type, statut, date_ouverture, "
-                + "positions_count, valeur_totale, observations FROM sous_comptes_titres "
-                + "WHERE user_id IN (" + placeholders + ") ORDER BY user_id, ordre", rs -> {
+        namedJdbc.query("""
+                SELECT id, user_id, numero, libelle, type, statut, date_ouverture, 
+                       positions_count, valeur_totale, observations 
+                FROM sous_comptes_titres 
+                WHERE user_id IN (:userIds) 
+                ORDER BY user_id, ordre
+                """, new MapSqlParameterSource(params), rs -> {
             sousComptes.computeIfAbsent(rs.getObject("user_id", UUID.class), k -> new ArrayList<>())
                     .add(new SousCompteDto(rs.getObject("id", UUID.class), rs.getString("numero"),
                             rs.getString("libelle"), rs.getString("type"), rs.getString("statut"),
                             rs.getObject("date_ouverture", LocalDate.class),
                             rs.getInt("positions_count"), rs.getLong("valeur_totale"),
                             rs.getString("observations")));
-        }, idArgs);
+        });
 
-        // 3) Assemble les dossiers en preservant l'ordre du SELECT principal.
         List<ClientDossier> result = new ArrayList<>(rows.size());
         for (Object[] r : rows) {
             UUID uid = (UUID) r[0];
@@ -742,5 +700,12 @@ public class ClientController {
         if (s == null) return null;
         String t = s.trim();
         return t.isEmpty() ? null : t;
+    }
+
+    record UpdateClientRequest(String raisonSociale, String rccm, String categorie,
+                               String typeCompte, String statut, String telephone,
+                               String email, String compteTitres, String compteEspecesLie,
+                               ReqAdresse adresse, List<ReqContact> signataires,
+                               List<ReqSousCompte> sousComptes) {
     }
 }

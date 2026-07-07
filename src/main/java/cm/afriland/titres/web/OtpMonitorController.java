@@ -1,12 +1,13 @@
 package cm.afriland.titres.web;
 
 import java.time.OffsetDateTime;
-import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
-import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -31,17 +32,34 @@ import cm.afriland.titres.support.Pagination;
  *
  * <p>Securite : reserve aux acteurs internes (jamais un client) ; le code en
  * clair n'est utilise que pour cet affichage (la verification reste basee sur
- * l'empreinte) ; chaque consultation est tracee en audit.</p>
+ * l'empreinte) ; chaque consultation est tracee en audit. Les filtres (q,
+ * activeOnly) sont composes via des clauses SQL fixes activees/desactivees
+ * conditionnellement ; toutes les valeurs variables transitent exclusivement
+ * par des parametres nommes (aucune concatenation de valeur utilisateur dans
+ * le texte SQL).</p>
  */
 @RestController
 @RequestMapping("/api/v1/admin/otp-log")
 public class OtpMonitorController {
 
-    private final JdbcTemplate jdbc;
+    private static final String BASE_FROM = "FROM mfa_challenges m JOIN users u ON u.id = m.user_id";
+
+    private static final String SELECT_COLUMNS = "SELECT m.id, m.user_id, m.code_enc, m.attempts, "
+            + "m.consumed, m.created_at, m.expires_at, "
+            + "u.nom, u.prenom, u.email, u.role, u.telephone ";
+
+    /** Fragment fixe active uniquement si {@code q} est fourni — aucune valeur inseree ici. */
+    private static final String FILTER_Q = " AND (lower(u.email) LIKE :like OR lower(u.nom) LIKE :like "
+            + "OR lower(coalesce(u.prenom,'')) LIKE :like OR coalesce(u.telephone,'') LIKE :likeRaw)";
+
+    /** Fragment fixe active uniquement si {@code activeOnly} est vrai — aucune valeur inseree ici. */
+    private static final String FILTER_ACTIVE_ONLY = " AND m.consumed = FALSE AND m.expires_at > now()";
+
+    private final NamedParameterJdbcTemplate jdbc;
     private final AuditService audit;
     private final RowMapper<OtpEntry> mapper;
 
-    public OtpMonitorController(JdbcTemplate jdbc, AuditService audit, SecretCipher cipher) {
+    public OtpMonitorController(NamedParameterJdbcTemplate jdbc, AuditService audit, SecretCipher cipher) {
         this.jdbc = jdbc;
         this.audit = audit;
         this.mapper = buildMapper(cipher);
@@ -52,11 +70,6 @@ public class OtpMonitorController {
             String telephone, String code, int attempts, boolean consumed, boolean active,
             OffsetDateTime createdAt, OffsetDateTime expiresAt) {
     }
-
-    private static final String SELECT = "SELECT m.id, m.user_id, m.code_enc, m.attempts, "
-            + "m.consumed, m.created_at, m.expires_at, "
-            + "u.nom, u.prenom, u.email, u.role, u.telephone "
-            + "FROM mfa_challenges m JOIN users u ON u.id = m.user_id";
 
     /** Construit le mapper : dechiffre {@code code_enc} a la lecture (tolerant aux erreurs). */
     private static RowMapper<OtpEntry> buildMapper(SecretCipher cipher) {
@@ -109,31 +122,30 @@ public class OtpMonitorController {
         }
         Pagination pg = Pagination.of(page, size);
 
+        // Le texte SQL n'est jamais compose a partir d'une valeur utilisateur : seuls des
+        // fragments constants sont ajoutes conditionnellement. Toute valeur variable est
+        // liee via un parametre nomme (:like, :likeRaw, :limit, :offset).
         StringBuilder where = new StringBuilder(" WHERE 1 = 1");
-        List<Object> args = new ArrayList<>();
-        if (q != null && !q.isBlank()) {
-            where.append(" AND (lower(u.email) LIKE ? OR lower(u.nom) LIKE ? "
-                    + "OR lower(coalesce(u.prenom,'')) LIKE ? OR coalesce(u.telephone,'') LIKE ?)");
-            String like = "%" + q.trim().toLowerCase() + "%";
-            args.add(like);
-            args.add(like);
-            args.add(like);
-            args.add("%" + q.trim() + "%");
+        Map<String, Object> params = new HashMap<>();
+        boolean hasQ = q != null && !q.isBlank();
+        if (hasQ) {
+            where.append(FILTER_Q);
+            params.put("like", "%" + q.trim().toLowerCase() + "%");
+            params.put("likeRaw", "%" + q.trim() + "%");
         }
         if (Boolean.TRUE.equals(activeOnly)) {
-            where.append(" AND m.consumed = FALSE AND m.expires_at > now()");
+            where.append(FILTER_ACTIVE_ONLY);
         }
 
         long total = jdbc.queryForObject(
-                "SELECT count(*) FROM mfa_challenges m JOIN users u ON u.id = m.user_id" + where,
-                Long.class, args.toArray());
+                "SELECT count(*) " + BASE_FROM + where, params, Long.class);
 
-        List<Object> dataArgs = new ArrayList<>(args);
-        dataArgs.add(pg.limit());
-        dataArgs.add(pg.offset());
+        Map<String, Object> dataParams = new HashMap<>(params);
+        dataParams.put("limit", pg.limit());
+        dataParams.put("offset", pg.offset());
         List<OtpEntry> data = jdbc.query(
-                SELECT + where + " ORDER BY m.created_at DESC LIMIT ? OFFSET ?",
-                mapper, dataArgs.toArray());
+                SELECT_COLUMNS + BASE_FROM + where + " ORDER BY m.created_at DESC LIMIT :limit OFFSET :offset",
+                dataParams, mapper);
 
         // Tracabilite : la consultation de codes OTP est un acte sensible.
         audit.log(user.id().toString(), "CONSULTATION_OTP", AuditService.SUCCES,

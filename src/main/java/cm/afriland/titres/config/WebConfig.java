@@ -1,5 +1,6 @@
 package cm.afriland.titres.config;
 
+import java.util.Arrays;
 import java.util.List;
 
 import org.springframework.context.annotation.Configuration;
@@ -30,10 +31,15 @@ public class WebConfig implements WebMvcConfigurer {
 
     /** CORS : seules les origines du frontend sont autorisees (pas de joker).
      *  {@code APP_FRONTEND_ORIGIN} peut lister plusieurs origines separees par
-     *  une virgule (ex. adresse publique + localhost de dev). */
+     *  une virgule (ex. adresse publique + localhost de dev). Le decoupage
+     *  evite volontairement toute regex : simple split sur la virgule litterale
+     *  suivi d'un trim, sans risque de backtracking. */
     @Override
     public void addCorsMappings(CorsRegistry registry) {
-        String[] origins = props.getFrontendOrigin().split("\\s*,\\s*");
+        String[] origins = Arrays.stream(props.getFrontendOrigin().split(","))
+                .map(String::trim)
+                .filter(o -> !o.isEmpty())
+                .toArray(String[]::new);
         registry.addMapping("/**")
                 .allowedOrigins(origins)
                 .allowedMethods("GET", "POST", "PATCH", "DELETE", "OPTIONS")

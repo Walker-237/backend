@@ -6,7 +6,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
-
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -19,7 +18,6 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
-
 import cm.afriland.titres.audit.AuditService;
 import cm.afriland.titres.config.AppProperties;
 import cm.afriland.titres.error.ApiException;
@@ -44,17 +42,6 @@ import jakarta.validation.constraints.Size;
 @RequestMapping("/api/v1/orders")
 public class OrderController {
 
-    private static final Set<String> ORDER_STATUSES = Set.of("SOUMIS", "EN_VERIFICATION",
-            "EN_ATTENTE_ADJUDICATION", "TOTALEMENT_RETENU", "PARTIELLEMENT_RETENU", "NON_RETENU", "ANNULE");
-
-    /** Statuts finaux : un ordre cloture ne peut plus changer de statut. */
-    private static final Set<String> FINAL_STATUSES = Set.of("ANNULE", "TOTALEMENT_RETENU",
-            "PARTIELLEMENT_RETENU", "NON_RETENU");
-
-    /** Resultats d'adjudication : saisis par l'agent puis valides par le superviseur. */
-    private static final Set<String> ADJUDICATION_RESULTS = Set.of("TOTALEMENT_RETENU",
-            "PARTIELLEMENT_RETENU", "NON_RETENU");
-
     private static final String SELECT = "SELECT o.id, o.reference, o.emission_id, o.client_id, o.isin, "
             + "o.volume, o.montant, o.taux_soumis, o.status, o.compte_especes, o.compte_titres, o.canal, "
             + "o.montant_adjuge, o.taux_adjuge, o.volume_alloue, o.commentaire_resultat, o.motif_annulation, "
@@ -69,6 +56,30 @@ public class OrderController {
             + "JOIN users u ON u.id = o.client_id "
             + "LEFT JOIN users va ON va.id = o.validated_by_agent";
 
+    private static final String STATUS_SOUMIS = "SOUMIS";
+    private static final String STATUS_EN_VERIFICATION = "EN_VERIFICATION";
+    private static final String STATUS_EN_ATTENTE_ADJUDICATION = "EN_ATTENTE_ADJUDICATION";
+    private static final String STATUS_TOTALEMENT_RETENU = "TOTALEMENT_RETENU";
+    private static final String STATUS_PARTIELLEMENT_RETENU = "PARTIELLEMENT_RETENU";
+    private static final String STATUS_NON_RETENU = "NON_RETENU";
+    private static final String STATUS_ANNULE = "ANNULE";
+
+    private static final Set<String> ORDER_STATUSES = Set.of(STATUS_SOUMIS, STATUS_EN_VERIFICATION,
+            STATUS_EN_ATTENTE_ADJUDICATION, STATUS_TOTALEMENT_RETENU, STATUS_PARTIELLEMENT_RETENU,
+            STATUS_NON_RETENU, STATUS_ANNULE);
+
+    private static final Set<String> FINAL_STATUSES = Set.of(STATUS_ANNULE, STATUS_TOTALEMENT_RETENU,
+            STATUS_PARTIELLEMENT_RETENU, STATUS_NON_RETENU);
+
+    private static final Set<String> ADJUDICATION_RESULTS = Set.of(STATUS_TOTALEMENT_RETENU,
+            STATUS_PARTIELLEMENT_RETENU, STATUS_NON_RETENU);
+
+    private static final String COL_STATUS = "status";
+
+    private static final String AND_CLIENT_ID = " AND o.client_id = ?";
+
+    private static final String VOTRE_ORDRE = "Votre ordre ";
+
     /** Delai de validation des co-signataires d'un compte joint (minutes). */
     private static final int COSIGN_TTL_MINUTES = 5;
 
@@ -78,8 +89,7 @@ public class OrderController {
     private final EmailService email;
     private final AppProperties props;
 
-    public OrderController(JdbcTemplate jdbc, AuditService audit, NotificationService notifications,
-                           EmailService email, AppProperties props) {
+    public OrderController(JdbcTemplate jdbc, AuditService audit, NotificationService notifications, EmailService email, AppProperties props) {
         this.jdbc = jdbc;
         this.audit = audit;
         this.notifications = notifications;
@@ -88,30 +98,27 @@ public class OrderController {
     }
 
     /** Identifiant du COMPTE (titulaire principal) : pour un co-signataire, on
-     *  resout vers son account_holder_id ; sinon l'utilisateur est lui-meme le compte. */
+     * resout vers son account_holder_id ; sinon l'utilisateur est lui-meme le compte. */
     private UUID accountId(UUID userId) {
         // NB : ne pas utiliser stream().findFirst() — le mapper peut renvoyer null
         // (compte individuel : account_holder_id IS NULL) et Optional refuse null.
-        List<UUID> holders = jdbc.query("SELECT account_holder_id FROM users WHERE id = ?",
-                (rs, n) -> rs.getObject("account_holder_id", UUID.class), userId);
+        List<UUID> holders = jdbc.query("SELECT account_holder_id FROM users WHERE id = ?", (rs, n) -> rs.getObject("account_holder_id", UUID.class), userId);
         UUID holder = holders.isEmpty() ? null : holders.get(0);
         return holder != null ? holder : userId;
     }
 
-    private record SignatoryRow(UUID id, String email, String nom, String telephone) {
-    }
+    private record SignatoryRow(UUID id, String email, String nom, String telephone) { }
 
     // ─────────────────────────────── DTO ────────────────────────────────────
-
     record OrderResponse(
-            UUID id, String reference, UUID emissionId, String emissionCode, String isin, String nature,
-            String emetteur, UUID clientId, String clientNom, String compteEspeces, String compteTitres,
-            int volume, long montant, double tauxSoumis, String status, OffsetDateTime dateSoumission,
-            OffsetDateTime updatedAt, Long montantAdjuge, Double tauxAdjuge, Integer volumeAlloue,
-            String commentaireResultat, String motifAnnulation, String canal, String notes,
-            String ipSoumission, String signatureData, Boolean signatureVerified, UUID validatedByAgent,
-            String validatedByAgentNom, OffsetDateTime dateValidationAgent,
-            String resultatPropose, OffsetDateTime resultatProposeAt, OffsetDateTime resultatValideAt) {
+            UUID id, String reference, UUID emissionId, String emissionCode, String isin, String nature, String emetteur,
+            UUID clientId, String clientNom, String compteEspeces, String compteTitres, int volume, long montant,
+            double tauxSoumis, String status, OffsetDateTime dateSoumission, OffsetDateTime updatedAt,
+            Long montantAdjuge, Double tauxAdjuge, Integer volumeAlloue, String commentaireResultat,
+            String motifAnnulation, String canal, String notes, String ipSoumission, String signatureData,
+            Boolean signatureVerified, UUID validatedByAgent, String validatedByAgentNom,
+            OffsetDateTime dateValidationAgent, String resultatPropose, OffsetDateTime resultatProposeAt,
+            OffsetDateTime resultatValideAt) {
     }
 
     record CreateOrderRequest(
@@ -121,11 +128,9 @@ public class OrderController {
             String signatureData) {
     }
 
-    record NotesRequest(@NotNull @Size(max = 2000) String notes) {
-    }
+    record NotesRequest(@NotNull @Size(max = 2000) String notes) { }
 
-    record VerifySignatureRequest(@NotNull Boolean verified) {
-    }
+    record VerifySignatureRequest(@NotNull Boolean verified) { }
 
     record RejectOrderRequest(
             @Size(min = 3, max = 500, message = "motif obligatoire (3 a 500 caracteres)") String motif) {
@@ -140,11 +145,9 @@ public class OrderController {
             @Size(max = 1000) String commentaire) {
     }
 
-    private record EmissionForOrder(String status, long vnu, long montantMin, String isin) {
-    }
+    private record EmissionForOrder(String status, long vnu, long montantMin, String isin) { }
 
-    record CoSignRequest(@NotNull Boolean approve) {
-    }
+    record CoSignRequest(@NotNull Boolean approve) { }
 
     record UpdateOrderRequest(
             @NotNull @Min(value = 1, message = "le volume doit être un entier positif") Integer volume,
@@ -152,15 +155,14 @@ public class OrderController {
             String signatureData) {
     }
 
-    record CoSignatureView(UUID orderId, String reference, String emissionCode, String nature,
-                           int volume, long montant, double tauxSoumis, OffsetDateTime expiresAt) {
+    record CoSignatureView(UUID orderId, String reference, String emissionCode, String nature, int volume, long montant,
+                           double tauxSoumis, OffsetDateTime expiresAt) {
     }
 
     private static final RowMapper<OrderResponse> MAPPER = (rs, n) -> {
         String clientNom = nomAffichage(rs.getString("client_nom"), rs.getString("client_prenom"));
         String agentNom = rs.getString("agent_nom");
-        String validatedByAgentNom = agentNom == null
-                ? null : nomAffichage(agentNom, rs.getString("agent_prenom"));
+        String validatedByAgentNom = agentNom == null ? null : nomAffichage(agentNom, rs.getString("agent_prenom"));
         return new OrderResponse(
                 rs.getObject("id", UUID.class),
                 rs.getString("reference"),
@@ -176,7 +178,7 @@ public class OrderController {
                 rs.getInt("volume"),
                 rs.getLong("montant"),
                 rs.getDouble("taux_soumis"),
-                rs.getString("status"),
+                rs.getString(COL_STATUS),
                 rs.getObject("date_soumission", OffsetDateTime.class),
                 rs.getObject("updated_at", OffsetDateTime.class),
                 rs.getObject("montant_adjuge", Long.class),
@@ -198,16 +200,9 @@ public class OrderController {
     };
 
     // ───────────────────────────── Handlers ─────────────────────────────────
-
     /** {@code GET /orders} — un client ne voit que ses ordres ; le staff voit tout. */
     @GetMapping
-    public PageResponse<OrderResponse> list(AuthUser user,
-                                            @RequestParam(required = false) String status,
-                                            @RequestParam(required = false) UUID emissionId,
-                                            @RequestParam(required = false) UUID clientId,
-                                            @RequestParam(required = false) Boolean pendingValidation,
-                                            @RequestParam(required = false) Integer page,
-                                            @RequestParam(required = false) Integer size) {
+    public PageResponse<OrderResponse> list(AuthUser user, @RequestParam(required = false) String status, @RequestParam(required = false) UUID emissionId, @RequestParam(required = false) UUID clientId, @RequestParam(required = false) Boolean pendingValidation, @RequestParam(required = false) Integer page, @RequestParam(required = false) Integer size) {
         Pagination pg = Pagination.of(page, size);
         StringBuilder dataSql = new StringBuilder(SELECT).append(" WHERE 1 = 1");
         StringBuilder countSql = new StringBuilder("SELECT count(*) FROM orders o WHERE 1 = 1");
@@ -216,13 +211,13 @@ public class OrderController {
         if (user.isClient()) {
             // Cloisonnement : un client est verrouille sur les ordres de SON compte
             // (pour un co-signataire d'un compte joint, le compte du titulaire principal).
-            dataSql.append(" AND o.client_id = ?");
-            countSql.append(" AND o.client_id = ?");
+            dataSql.append(AND_CLIENT_ID);
+            countSql.append(AND_CLIENT_ID);
             args.add(accountId(user.id()));
         } else {
             if (clientId != null) {
-                dataSql.append(" AND o.client_id = ?");
-                countSql.append(" AND o.client_id = ?");
+                dataSql.append(AND_CLIENT_ID);
+                countSql.append(AND_CLIENT_ID);
                 args.add(clientId);
             }
             if (status != null && !status.isEmpty()) {
@@ -244,7 +239,6 @@ public class OrderController {
         }
 
         long total = jdbc.queryForObject(countSql.toString(), Long.class, args.toArray());
-
         dataSql.append(" ORDER BY o.date_soumission DESC LIMIT ? OFFSET ?");
         List<Object> dataArgs = new ArrayList<>(args);
         dataArgs.add(pg.limit());
@@ -270,18 +264,22 @@ public class OrderController {
     public List<CoSignatureView> pendingCoSignatures(AuthUser user) {
         if (!user.isClient()) return List.of();
         return jdbc.query(
-                "SELECT o.id, o.reference, o.volume, o.montant, o.taux_soumis, e.code AS emission_code, "
-                        + "e.nature AS emission_nature, s.expires_at "
-                        + "FROM order_signatures s "
-                        + "JOIN orders o ON o.id = s.order_id "
-                        + "JOIN emissions e ON e.id = o.emission_id "
-                        + "WHERE s.signatory_id = ? AND s.status = 'PENDING' "
-                        + "AND o.status = 'EN_ATTENTE_SIGNATURES' AND s.expires_at > now() "
-                        + "ORDER BY s.expires_at ASC",
+                "SELECT o.id, o.reference, o.volume, o.montant, o.taux_soumis, e.code AS emission_code, " +
+                        "e.nature AS emission_nature, s.expires_at " +
+                        "FROM order_signatures s " +
+                        "JOIN orders o ON o.id = s.order_id " +
+                        "JOIN emissions e ON e.id = o.emission_id " +
+                        "WHERE s.signatory_id = ? AND s.status = 'PENDING' " +
+                        "AND o.status = 'EN_ATTENTE_SIGNATURES' AND s.expires_at > now() " +
+                        "ORDER BY s.expires_at ASC",
                 (rs, n) -> new CoSignatureView(
-                        rs.getObject("id", UUID.class), rs.getString("reference"),
-                        rs.getString("emission_code"), rs.getString("emission_nature"),
-                        rs.getInt("volume"), rs.getLong("montant"), rs.getDouble("taux_soumis"),
+                        rs.getObject("id", UUID.class),
+                        rs.getString("reference"),
+                        rs.getString("emission_code"),
+                        rs.getString("emission_nature"),
+                        rs.getInt("volume"),
+                        rs.getLong("montant"),
+                        rs.getDouble("taux_soumis"),
                         rs.getObject("expires_at", OffsetDateTime.class)),
                 user.id());
     }
@@ -293,56 +291,51 @@ public class OrderController {
      * notifie l'ensemble des signataires du compte.
      */
     @PostMapping("/{id}/cosign")
-    public OrderResponse coSign(AuthUser user, ClientIp ip, @PathVariable UUID id,
-                                @Valid @RequestBody CoSignRequest req) {
+    public OrderResponse coSign(AuthUser user, ClientIp ip, @PathVariable UUID id, @Valid @RequestBody CoSignRequest req) {
         if (!user.isClient()) {
             throw ApiException.forbidden("Seul un signataire du compte peut valider cette opération.");
         }
         OrderResponse order = fetch(id);
-
         String sigStatus = jdbc.query(
-                "SELECT status FROM order_signatures WHERE order_id = ? AND signatory_id = ? "
-                        + "AND expires_at > now()",
-                (rs, n) -> rs.getString("status"), id, user.id())
+                        "SELECT status FROM order_signatures WHERE order_id = ? AND signatory_id = ? " +
+                                "AND expires_at > now()",
+                        (rs, n) -> rs.getString(COL_STATUS), id, user.id())
                 .stream().findFirst().orElse(null);
-        ApiException.ensure(sigStatus != null,
-                "Aucune demande de validation en attente pour vous sur cette opération.");
+
+        ApiException.ensure(sigStatus != null, "Aucune demande de validation en attente pour vous sur cette opération.");
         ApiException.ensure("PENDING".equals(sigStatus), "Vous avez déjà répondu à cette demande.");
-        ApiException.ensure("EN_ATTENTE_SIGNATURES".equals(order.status()),
-                "Cette opération n'est plus en attente de signatures.");
+        ApiException.ensure("EN_ATTENTE_SIGNATURES".equals(order.status()), "Cette opération n'est plus en attente de signatures.");
 
         UUID account = order.clientId();
         if (req.approve()) {
-            jdbc.update("UPDATE order_signatures SET status='SIGNED', decided_at=now() "
-                    + "WHERE order_id = ? AND signatory_id = ?", id, user.id());
+            jdbc.update("UPDATE order_signatures SET status='SIGNED', decided_at=now() " +
+                    "WHERE order_id = ? AND signatory_id = ?", id, user.id());
+
             Long restantes = jdbc.queryForObject(
                     "SELECT count(*) FROM order_signatures WHERE order_id = ? AND status = 'PENDING'",
                     Long.class, id);
-            audit.log(user.id().toString(), "COSIGNATURE_VALIDATION", AuditService.SUCCES,
-                    order.reference(), ip.value());
+
+            audit.log(user.id().toString(), "COSIGNATURE_VALIDATION", AuditService.SUCCES, order.reference(), ip.value());
+
             if (restantes != null && restantes == 0) {
                 // Toutes les signatures obtenues -> l'ordre est transmis (SOUMIS).
-                jdbc.update("UPDATE orders SET status='SOUMIS', updated_at=now() "
-                        + "WHERE id = ? AND status = 'EN_ATTENTE_SIGNATURES'", id);
-                notifyAccount(account, "SUCCESS", "Opération validée et transmise",
-                        "L'ordre " + order.reference() + " a été validé par tous les signataires et "
-                                + "est désormais en cours de traitement.", order.reference());
+                jdbc.update("UPDATE orders SET status='SOUMIS', updated_at=now() " +
+                        "WHERE id = ? AND status = 'EN_ATTENTE_SIGNATURES'", id);
+                notifyAccount(account, "SUCCESS", "Opération validée et transmise", "L'ordre " + order.reference() + " a été validé par tous les signataires et " +
+                        "est désormais en cours de traitement.", order.reference());
             } else {
-                notifyAccount(account, "INFO", "Validation enregistrée",
-                        "Votre validation de l'ordre " + order.reference() + " est enregistrée. "
-                                + "En attente des autres signataires.", order.reference());
+                notifyAccount(account, "INFO", "Validation enregistrée", "Votre validation de l'ordre " + order.reference() + " est enregistrée. " +
+                        "En attente des autres signataires.", order.reference());
             }
         } else {
-            jdbc.update("UPDATE order_signatures SET status='REJECTED', decided_at=now() "
-                    + "WHERE order_id = ? AND signatory_id = ?", id, user.id());
-            jdbc.update("UPDATE orders SET status='ANNULE', "
-                    + "motif_annulation='Opération refusée par un co-signataire du compte joint', "
-                    + "updated_at=now() WHERE id = ? AND status = 'EN_ATTENTE_SIGNATURES'", id);
-            audit.log(user.id().toString(), "COSIGNATURE_REFUS", AuditService.SUCCES,
-                    order.reference(), ip.value());
-            notifyAccount(account, "WARN", "Opération rejetée",
-                    "L'ordre " + order.reference() + " a été rejeté car un signataire n'a pas validé "
-                            + "l'opération.", order.reference());
+            jdbc.update("UPDATE order_signatures SET status='REJECTED', decided_at=now() " +
+                    "WHERE order_id = ? AND signatory_id = ?", id, user.id());
+            jdbc.update("UPDATE orders SET status='ANNULE', " +
+                    "motif_annulation='Opération refusée par un co-signataire du compte joint', " +
+                    "updated_at=now() WHERE id = ? AND status = 'EN_ATTENTE_SIGNATURES'", id);
+            audit.log(user.id().toString(), "COSIGNATURE_REFUS", AuditService.SUCCES, order.reference(), ip.value());
+            notifyAccount(account, "WARN", "Opération rejetée", "L'ordre " + order.reference() + " a été rejeté car un signataire n'a pas validé " +
+                    "l'opération.", order.reference());
         }
         return scrubForClient(fetch(id));
     }
@@ -350,9 +343,8 @@ public class OrderController {
     /** Notifie tous les signataires d'un compte (titulaire principal + co-titulaires). */
     private void notifyAccount(UUID account, String type, String titre, String message, String reference) {
         try {
-            jdbc.update("INSERT INTO notifications (user_id, type, titre, message, reference) "
-                            + "SELECT id, ?, ?, ?, ? FROM users WHERE id = ? OR account_holder_id = ?",
-                    type, titre, message, reference, account, account);
+            jdbc.update("INSERT INTO notifications (user_id, type, titre, message, reference) " +
+                    "SELECT id, ?, ?, ?, ? FROM users WHERE id = ? OR account_holder_id = ?", type, titre, message, reference, account, account);
         } catch (RuntimeException ignored) {
             // Une notification ne doit jamais interrompre l'operation metier.
         }
@@ -360,30 +352,53 @@ public class OrderController {
 
     /** {@code POST /orders} — soumission d'un ordre par un client. */
     @PostMapping
-    public ResponseEntity<OrderResponse> create(AuthUser user, ClientIp ip,
-                                                @Valid @RequestBody CreateOrderRequest req) {
+    public ResponseEntity<OrderResponse> create(AuthUser user, ClientIp ip, @Valid @RequestBody CreateOrderRequest req) {
         if (!user.isClient()) {
             throw ApiException.forbidden("Seul un client peut soumettre un ordre.");
         }
 
+        EmissionForOrder emission = loadOpenEmission(req.emissionId());
+        UUID account = accountId(user.id());
+        String[] comptes = loadComptes(account);
+        long montant = computeMontant(req.volume(), emission.vnu(), emission.montantMin());
+
+        List<SignatoryRow> signataires = loadActiveSignatories(account);
+        boolean joint = signataires.size() > 1;
+        String initialStatus = joint ? "EN_ATTENTE_SIGNATURES" : STATUS_SOUMIS;
+
+        String[] referenceHolder = new String[1];
+        UUID newId = insertOrderWithRetry(req, account, emission, montant, initialStatus, comptes, ip.value(), referenceHolder);
+        String reference = referenceHolder[0];
+
+        audit.log(user.id().toString(), "SOUMISSION_ORDRE", AuditService.SUCCES, reference, ip.value());
+
+        if (joint) {
+            notifyJointCreation(user.id(), signataires, reference, newId);
+        } else {
+            notifications.notify(user.id(), "INFO", "Ordre soumis", VOTRE_ORDRE + reference + " a été enregistré et est en cours de traitement.", reference);
+        }
+
+        return ResponseEntity.status(HttpStatus.CREATED).body(fetch(newId));
+    }
+
+    private EmissionForOrder loadOpenEmission(UUID emissionId) {
         EmissionForOrder emission = jdbc.query(
-                        "SELECT status, valeur_nominale_unitaire, montant_minimum, isin "
+                        "SELECT " + COL_STATUS + ", valeur_nominale_unitaire, montant_minimum, isin "
                                 + "FROM emissions WHERE id = ?",
-                        (rs, n) -> new EmissionForOrder(rs.getString("status"),
+                        (rs, n) -> new EmissionForOrder(rs.getString(COL_STATUS),
                                 rs.getLong("valeur_nominale_unitaire"),
                                 rs.getLong("montant_minimum"), rs.getString("isin")),
-                        req.emissionId())
+                        emissionId)
                 .stream().findFirst().orElse(null);
         if (emission == null) {
             throw ApiException.notFound("Émission introuvable.");
         }
         ApiException.ensure("PUBLIE".equals(emission.status()),
                 "cette émission n'est pas ouverte à la souscription");
+        return emission;
+    }
 
-        // Pour un co-signataire, on resout vers le compte du titulaire principal :
-        // tous les signataires partagent le meme compte-titres et les memes ordres.
-        UUID account = accountId(user.id());
-
+    private String[] loadComptes(UUID account) {
         String[] comptes = jdbc.queryForObject(
                 "SELECT compte_titres, compte_especes FROM users WHERE id = ?",
                 (rs, n) -> new String[]{rs.getString("compte_titres"), rs.getString("compte_especes")},
@@ -391,97 +406,83 @@ public class OrderController {
         if (comptes == null || comptes[0] == null || comptes[1] == null) {
             throw ApiException.badRequest("Aucun compte-titres rattaché à votre profil.");
         }
+        return comptes;
+    }
 
+    private long computeMontant(int volume, long vnu, long montantMin) {
         long montant;
         try {
-            montant = Math.multiplyExact((long) req.volume(), emission.vnu());
+            montant = Math.multiplyExact((long) volume, vnu);
         } catch (ArithmeticException e) {
             throw ApiException.badRequest("Montant de l'ordre hors limites.");
         }
-        ApiException.ensure(montant >= emission.montantMin(),
+        ApiException.ensure(montant >= montantMin,
                 "le montant de l'ordre est inférieur au minimum de souscription");
+        return montant;
+    }
 
-        // Un compte peut soumettre PLUSIEURS ordres sur une meme emission (le
-        // frontend confirme par un pop-up si un ordre actif existe deja sur le
-        // meme titre). Aucune contrainte d'unicite n'est appliquee ici.
-
-        // Signataires actifs du compte (titulaire principal + co-titulaires). Si le
-        // compte est joint (plusieurs signataires), l'ordre attend la validation de
-        // TOUS les AUTRES signataires avant d'etre transmis.
-        List<SignatoryRow> signataires = jdbc.query(
+    private List<SignatoryRow> loadActiveSignatories(UUID account) {
+        return jdbc.query(
                 "SELECT id, email, nom, prenom, telephone FROM users "
                         + "WHERE (id = ? OR account_holder_id = ?) AND statut = 'ACTIF'",
                 (rs, n) -> new SignatoryRow(rs.getObject("id", UUID.class), rs.getString("email"),
                         nomAffichage(rs.getString("nom"), rs.getString("prenom")), rs.getString("telephone")),
                 account, account);
-        boolean joint = signataires.size() > 1;
-        String initialStatus = joint ? "EN_ATTENTE_SIGNATURES" : "SOUMIS";
+    }
 
-        // Reference UNIQUE a numerotation annuelle. Sous concurrence, count(*)+1
-        // peut produire deux fois le meme numero : on retente sur conflit d'unicite.
-        String reference = null;
+    private UUID insertOrderWithRetry(CreateOrderRequest req, UUID account, EmissionForOrder emission,
+                                      long montant, String initialStatus, String[] comptes, String ipValue,
+                                      String[] reference) {
         UUID newId = null;
         for (int attempt = 0; attempt < 5 && newId == null; attempt++) {
-            reference = nextOrderReference();
+            reference[0] = nextOrderReference();
             try {
                 newId = jdbc.queryForObject(
                         "INSERT INTO orders (reference, emission_id, client_id, isin, volume, montant, "
                                 + "taux_soumis, status, compte_especes, compte_titres, canal, ip_soumission, "
                                 + "signature_data) "
                                 + "VALUES (?,?,?,?,?,?,?,?,?,?,'EN_LIGNE',?,?) RETURNING id",
-                        UUID.class, reference, req.emissionId(), account, emission.isin(), req.volume(),
-                        montant, req.tauxSoumis(), initialStatus, comptes[1], comptes[0], ip.value(),
+                        UUID.class, reference[0], req.emissionId(), account, emission.isin(), req.volume(),
+                        montant, req.tauxSoumis(), initialStatus, comptes[1], comptes[0], ipValue,
                         req.signatureData());
             } catch (org.springframework.dao.DataIntegrityViolationException e) {
-                // Seule la reference d'ordre est desormais soumise a unicite :
-                // un conflit signifie une collision de numerotation -> on retente.
                 if (attempt == 4) throw e;
             }
         }
+        return newId;
+    }
 
-        audit.log(user.id().toString(), "SOUMISSION_ORDRE", AuditService.SUCCES, reference, ip.value());
-
-        if (joint) {
-            // Compte joint : une demande de signature (TTL 5 min) par AUTRE signataire ;
-            // l'emetteur consent par sa soumission. Chacun est notifie (in-app + e-mail).
-            OffsetDateTime expiry = OffsetDateTime.now().plusMinutes(COSIGN_TTL_MINUTES);
-            int demandes = 0;
-            for (SignatoryRow s : signataires) {
-                if (s.id().equals(user.id())) continue;
-                jdbc.update("INSERT INTO order_signatures (order_id, signatory_id, expires_at) VALUES (?,?,?)",
-                        newId, s.id(), expiry);
-                notifications.notify(s.id(), "WARN", "Validation requise (compte joint)",
-                        "Une opération (" + reference + ") sur votre compte-titres joint requiert votre "
-                                + "validation sous " + COSIGN_TTL_MINUTES + " minutes. Connectez-vous pour valider.",
-                        reference);
-                sendCoSignatureEmail(s.email(), s.nom(), reference);
-                demandes++;
-            }
-            notifications.notify(user.id(), "INFO", "Ordre en attente de signatures",
-                    "Votre ordre " + reference + " attend la validation de " + demandes
-                            + " co-signataire(s). Il sera transmis une fois toutes les validations obtenues.",
+    private void notifyJointCreation(UUID creatorId, List<SignatoryRow> signataires, String reference, UUID orderId) {
+        OffsetDateTime expiry = OffsetDateTime.now().plusMinutes(COSIGN_TTL_MINUTES);
+        int demandes = 0;
+        for (SignatoryRow s : signataires) {
+            if (s.id().equals(creatorId)) continue;
+            jdbc.update("INSERT INTO order_signatures (order_id, signatory_id, expires_at) VALUES (?,?,?)",
+                    orderId, s.id(), expiry);
+            notifications.notify(s.id(), "WARN", "Validation requise (compte joint)",
+                    "Une opération (" + reference + ") sur votre compte-titres joint requiert votre "
+                            + "validation sous " + COSIGN_TTL_MINUTES + " minutes. Connectez-vous pour valider.",
                     reference);
-        } else {
-            notifications.notify(user.id(), "INFO", "Ordre soumis",
-                    "Votre ordre " + reference + " a été enregistré et est en cours de traitement.",
-                    reference);
+            sendCoSignatureEmail(s.email(), s.nom(), reference);
+            demandes++;
         }
-        return ResponseEntity.status(HttpStatus.CREATED).body(fetch(newId));
+        notifications.notify(creatorId, "INFO", "Ordre en attente de signatures",
+                VOTRE_ORDRE + reference + " attend la validation de " + demandes
+                        + " co-signataire(s). Il sera transmis une fois toutes les validations obtenues.",
+                reference);
     }
 
     /** Envoie au signataire un e-mail l'invitant a se connecter pour valider l'ordre. */
     private void sendCoSignatureEmail(String to, String nom, String reference) {
         if (to == null || !to.contains("@")) return;
-        String origin = props.getFrontendOrigin() == null ? ""
-                : props.getFrontendOrigin().split(",")[0].trim();
+        String origin = props.getFrontendOrigin() == null ? "" : props.getFrontendOrigin().split(",")[0].trim();
         String lien = origin.isEmpty() ? "votre espace investisseur" : origin;
-        String html = "<p>Bonjour " + esc(nom) + ",</p>"
-                + "<p>Une opération (<b>" + esc(reference) + "</b>) a été initiée sur votre compte-titres "
-                + "joint et requiert <b>votre validation</b>.</p>"
-                + "<p>Connectez-vous avec vos identifiants personnels pour l'approuver ou la refuser : "
-                + "<a href=\"" + esc(lien) + "\">" + esc(lien) + "</a></p>"
-                + "<p>Sans validation de votre part sous <b>" + COSIGN_TTL_MINUTES
-                + " minutes</b>, l'opération sera automatiquement rejetée.</p>";
+        String html = "<p>Bonjour " + esc(nom) + ",</p>" +
+                "<p>Une opération (<b>" + esc(reference) + "</b>) a été initiée sur votre compte-titres " +
+                "joint et requiert <b>votre validation</b>.</p>" +
+                "<p>Connectez-vous avec vos identifiants personnels pour l'approuver ou la refuser : " +
+                "<a href=\"" + esc(lien) + "\">" + esc(lien) + "</a></p>" +
+                "<p>Sans validation de votre part sous <b>" + COSIGN_TTL_MINUTES + " minutes</b>, l'opération sera automatiquement rejetée.</p>";
         try {
             email.sendOne(to, "Validation requise — opération sur compte-titres joint", html);
         } catch (RuntimeException ignored) {
@@ -499,42 +500,31 @@ public class OrderController {
     public OrderResponse cancel(AuthUser user, ClientIp ip, @PathVariable UUID id) {
         OrderResponse order = fetch(id);
         authorizeView(user, order);
-        ApiException.ensure("SOUMIS".equals(order.status()),
-                "seul un ordre au statut « Soumis » peut être annulé");
-
-        jdbc.update("UPDATE orders SET status='ANNULE', motif_annulation=?, updated_at=now() WHERE id=?",
-                "Annulation à la demande du client", id);
-
-        audit.log(user.id().toString(), "ANNULATION_ORDRE", AuditService.SUCCES,
-                order.reference(), ip.value());
-        notifications.notify(order.clientId(), "INFO", "Ordre annulé",
-                "Votre ordre " + order.reference() + " a été annulé.", order.reference());
+        ApiException.ensure(STATUS_SOUMIS.equals(order.status()), "seul un ordre au statut « Soumis » peut être annulé");
+        jdbc.update("UPDATE orders SET status='ANNULE', motif_annulation=?, updated_at=now() WHERE id=?", "Annulation à la demande du client", id);
+        audit.log(user.id().toString(), "ANNULATION_ORDRE", AuditService.SUCCES, order.reference(), ip.value());
+        notifications.notify(order.clientId(), "INFO", "Ordre annulé", "Votre ordre " + order.reference() + " a été annulé.", order.reference());
         return fetch(id);
     }
 
     /** {@code PATCH /orders/:id} — modification d'un ordre SOUMIS par le client propriétaire. */
     @PatchMapping("/{id}")
-    public OrderResponse update(AuthUser user, ClientIp ip, @PathVariable UUID id,
-                                @Valid @RequestBody UpdateOrderRequest req) {
+    public OrderResponse update(AuthUser user, ClientIp ip, @PathVariable UUID id, @Valid @RequestBody UpdateOrderRequest req) {
         if (!user.isClient()) {
             throw ApiException.forbidden("Seul un client peut modifier son ordre.");
         }
         OrderResponse order = fetch(id);
         authorizeView(user, order);
-        ApiException.ensure("SOUMIS".equals(order.status()),
-                "seul un ordre au statut « Soumis » peut être modifié");
-        ApiException.ensure(order.validatedByAgent() == null,
-                "cet ordre a déjà été pris en charge par un agent et ne peut plus être modifié");
+        ApiException.ensure(STATUS_SOUMIS.equals(order.status()), "seul un ordre au statut « Soumis » peut être modifié");
+        ApiException.ensure(order.validatedByAgent() == null, "cet ordre a déjà été pris en charge par un agent et ne peut plus être modifié");
 
         Long vnu = jdbc.queryForObject(
-                "SELECT valeur_nominale_unitaire FROM emissions WHERE id = ?",
-                Long.class, order.emissionId());
+                "SELECT valeur_nominale_unitaire FROM emissions WHERE id = ?", Long.class, order.emissionId());
         if (vnu == null) throw ApiException.badRequest("Émission introuvable.");
         long montant = (long) req.volume() * vnu;
 
-        jdbc.update("UPDATE orders SET volume=?, taux_soumis=?, montant=?, "
-                + "signature_data=COALESCE(?,signature_data), updated_at=now() WHERE id=?",
-                req.volume(), req.tauxSoumis(), montant, req.signatureData(), id);
+        jdbc.update("UPDATE orders SET volume=?, taux_soumis=?, montant=?, " +
+                "signature_data=COALESCE(?,signature_data), updated_at=now() WHERE id=?", req.volume(), req.tauxSoumis(), montant, req.signatureData(), id);
 
         audit.log(user.id().toString(), "MODIFICATION_ORDRE", AuditService.SUCCES, order.reference(), ip.value());
         return fetch(id);
@@ -545,39 +535,25 @@ public class OrderController {
     public OrderResponse validate(AuthUser user, ClientIp ip, @PathVariable UUID id) {
         user.require(Permission.ORDER_VALIDATE);
         OrderResponse order = fetch(id);
-        ApiException.ensure("SOUMIS".equals(order.status()) || "EN_VERIFICATION".equals(order.status()),
-                "cet ordre ne peut pas être validé dans son statut actuel");
-
-        jdbc.update("UPDATE orders SET status='EN_ATTENTE_ADJUDICATION', validated_by_agent=?, "
-                + "date_validation_agent=now(), updated_at=now() WHERE id=?", user.id(), id);
-
-        audit.log(user.id().toString(), "VALIDATION_ORDRE", AuditService.SUCCES,
-                order.reference(), ip.value());
-        notifications.notify(order.clientId(), "INFO", "Ordre validé",
-                "Votre ordre " + order.reference()
-                        + " est validé et en cours de traitement.", order.reference());
+        ApiException.ensure(STATUS_SOUMIS.equals(order.status()) || STATUS_EN_VERIFICATION.equals(order.status()), "cet ordre ne peut pas être validé dans son statut actuel");
+        jdbc.update("UPDATE orders SET status='EN_ATTENTE_ADJUDICATION', validated_by_agent=?, " +
+                "date_validation_agent=now(), updated_at=now() WHERE id=?", user.id(), id);
+        audit.log(user.id().toString(), "VALIDATION_ORDRE", AuditService.SUCCES, order.reference(), ip.value());
+        notifications.notify(order.clientId(), "INFO", "Ordre validé", "Votre ordre " + order.reference() + " est validé et en cours de traitement.", order.reference());
         return fetch(id);
     }
 
     /** {@code POST /orders/:id/reject} — rejet motive d'un ordre (ORDER_VALIDATE). */
     @PostMapping("/{id}/reject")
-    public OrderResponse reject(AuthUser user, ClientIp ip, @PathVariable UUID id,
-                                @Valid @RequestBody RejectOrderRequest req) {
+    public OrderResponse reject(AuthUser user, ClientIp ip, @PathVariable UUID id, @Valid @RequestBody RejectOrderRequest req) {
         user.require(Permission.ORDER_VALIDATE);
         OrderResponse order = fetch(id);
         // Un ordre dans un statut final (y compris NON_RETENU, résultat d'adjudication
         // validé) ne peut plus être rejeté — cohérent avec changeStatus().
-        ApiException.ensure(!FINAL_STATUSES.contains(order.status()),
-                "cet ordre est dans un statut final et ne peut plus être rejeté");
-
-        jdbc.update("UPDATE orders SET status='ANNULE', motif_annulation=?, updated_at=now() WHERE id=?",
-                req.motif().trim(), id);
-
-        audit.log(user.id().toString(), "REJET_ORDRE", AuditService.SUCCES,
-                order.reference(), ip.value());
-        notifications.notify(order.clientId(), "WARN", "Ordre rejeté",
-                "Votre ordre " + order.reference() + " a été rejeté. Motif : " + req.motif().trim(),
-                order.reference());
+        ApiException.ensure(!FINAL_STATUSES.contains(order.status()), "cet ordre est dans un statut final et ne peut plus être rejeté");
+        jdbc.update("UPDATE orders SET status='ANNULE', motif_annulation=?, updated_at=now() WHERE id=?", req.motif().trim(), id);
+        audit.log(user.id().toString(), "REJET_ORDRE", AuditService.SUCCES, order.reference(), ip.value());
+        notifications.notify(order.clientId(), "WARN", "Ordre rejeté", "Votre ordre " + order.reference() + " a été rejeté. Motif : " + req.motif().trim(), order.reference());
         return fetch(id);
     }
 
@@ -591,68 +567,52 @@ public class OrderController {
      * transitions de traitement restent immédiates (ORDER_VALIDATE).</p>
      */
     @PostMapping("/{id}/status")
-    public OrderResponse changeStatus(AuthUser user, ClientIp ip, @PathVariable UUID id,
-                                      @Valid @RequestBody ChangeStatusRequest req) {
+    public OrderResponse changeStatus(AuthUser user, ClientIp ip, @PathVariable UUID id, @Valid @RequestBody ChangeStatusRequest req) {
         OrderResponse order = fetch(id);
         ApiException.ensure(ORDER_STATUSES.contains(req.status()), "statut d'ordre invalide");
         // Un ordre cloture (etat final) ne peut plus changer de statut.
-        ApiException.ensure(!FINAL_STATUSES.contains(order.status()),
-                "cet ordre est clôturé : son statut ne peut plus être modifié");
+        ApiException.ensure(!FINAL_STATUSES.contains(order.status()), "cet ordre est clôturé : son statut ne peut plus être modifié");
 
         // ── Adjudication DIRECTE (un seul niveau) : l'agent applique le résultat ──
-        // Plus de validation superviseur : le résultat saisi par l'agent
-        // (ORDER_RESULT) prend effet immédiatement et l'ordre est finalisé.
         if (ADJUDICATION_RESULTS.contains(req.status())) {
             user.require(Permission.ORDER_RESULT);
-            ApiException.ensure("EN_ATTENTE_ADJUDICATION".equals(order.status()),
-                    "le résultat ne peut être saisi que pour un ordre transmis à l'adjudication");
+            ApiException.ensure(STATUS_EN_ATTENTE_ADJUDICATION.equals(order.status()), "le résultat ne peut être saisi que pour un ordre transmis à l'adjudication");
 
             Long montantAdjuge = req.montantAdjuge() != null ? req.montantAdjuge() : order.montantAdjuge();
-            Integer volumeAlloue = req.volumeAlloue() != null
-                    ? req.volumeAlloue() : order.volumeAlloue();
+            Integer volumeAlloue = req.volumeAlloue() != null ? req.volumeAlloue() : order.volumeAlloue();
             Double tauxAdjuge = req.tauxAdjuge() != null ? req.tauxAdjuge() : order.tauxAdjuge();
-            String commentaire = req.commentaire() != null
-                    ? req.commentaire().trim() : order.commentaireResultat();
+            String commentaire = req.commentaire() != null ? req.commentaire().trim() : order.commentaireResultat();
 
-            // Le résultat est appliqué et marqué validé par l'agent lui-même
-            // (resultat_valide_at renseigné) : l'ordre atteint son statut final.
-            jdbc.update("UPDATE orders SET status=?, resultat_propose=?, resultat_propose_par=?, "
-                            + "resultat_propose_at=now(), resultat_valide_par=?, "
-                            + "resultat_valide_at=now(), montant_adjuge=?, volume_alloue=?, "
-                            + "taux_adjuge=?, commentaire_resultat=?, updated_at=now() WHERE id=?",
-                    req.status(), req.status(), user.id(), user.id(),
-                    montantAdjuge, volumeAlloue, tauxAdjuge, commentaire, id);
+            jdbc.update("UPDATE orders SET status=?, resultat_propose=?, resultat_propose_par=?, " +
+                            "resultat_propose_at=now(), resultat_valide_par=?, " +
+                            "resultat_valide_at=now(), montant_adjuge=?, volume_alloue=?, " +
+                            "taux_adjuge=?, commentaire_resultat=?, updated_at=now() WHERE id=?",
+                    req.status(), req.status(), user.id(), user.id(), montantAdjuge, volumeAlloue, tauxAdjuge, commentaire, id);
 
-            audit.log(user.id().toString(), "ADJUDICATION_" + req.status(),
-                    AuditService.SUCCES, order.reference(), ip.value());
-            // Le client est informé sans détail interne (pas de nom de validateur).
-            notifications.notify(order.clientId(), "INFO", "Mise à jour de votre ordre",
-                    "Votre ordre " + order.reference() + " a été traité.", order.reference());
+            audit.log(user.id().toString(), "ADJUDICATION_" + req.status(), AuditService.SUCCES, order.reference(), ip.value());
+
+            notifications.notify(order.clientId(), "INFO", "Mise à jour de votre ordre", "Votre ordre " + order.reference() + " a été traité.", order.reference());
             return fetch(id);
         }
 
         // ── Transitions de traitement immediates (verification, transmission, annulation) ──
         user.require(Permission.ORDER_VALIDATE);
         String motif = order.motifAnnulation();
-        if ("ANNULE".equals(req.status()) && req.motif() != null) {
+        if (STATUS_ANNULE.equals(req.status()) && req.motif() != null) {
             motif = req.motif().trim();
         }
         UUID validatedBy = order.validatedByAgent();
         OffsetDateTime dateValidation = order.dateValidationAgent();
-        if ("EN_ATTENTE_ADJUDICATION".equals(req.status()) && order.validatedByAgent() == null) {
+        if (STATUS_EN_ATTENTE_ADJUDICATION.equals(req.status()) && order.validatedByAgent() == null) {
             validatedBy = user.id();
             dateValidation = OffsetDateTime.now();
         }
 
-        jdbc.update("UPDATE orders SET status=?, motif_annulation=?, validated_by_agent=?, "
-                        + "date_validation_agent=?, updated_at=now() WHERE id=?",
-                req.status(), motif, validatedBy, dateValidation, id);
+        jdbc.update("UPDATE orders SET status=?, motif_annulation=?, validated_by_agent=?, " +
+                "date_validation_agent=?, updated_at=now() WHERE id=?", req.status(), motif, validatedBy, dateValidation, id);
 
-        audit.log(user.id().toString(), "CHANGEMENT_STATUT_" + req.status(), AuditService.SUCCES,
-                order.reference(), ip.value());
-        notifications.notify(order.clientId(), "INFO", "Mise à jour de votre ordre",
-                "Le statut de votre ordre " + order.reference() + " a évolué : " + req.status() + ".",
-                order.reference());
+        audit.log(user.id().toString(), "CHANGEMENT_STATUT_" + req.status(), AuditService.SUCCES, order.reference(), ip.value());
+        notifications.notify(order.clientId(), "INFO", "Mise à jour de votre ordre", "Le statut de votre ordre " + order.reference() + " a évolué : " + req.status() + ".", order.reference());
         return fetch(id);
     }
 
@@ -665,17 +625,11 @@ public class OrderController {
     public OrderResponse validateResult(AuthUser user, ClientIp ip, @PathVariable UUID id) {
         user.require(Permission.ORDER_RESULT_VALIDATE);
         OrderResponse order = fetch(id);
-        ApiException.ensure(order.resultatPropose() != null && order.resultatValideAt() == null,
-                "aucun résultat d'adjudication en attente de validation pour cet ordre");
-
-        jdbc.update("UPDATE orders SET status=?, resultat_valide_par=?, resultat_valide_at=now(), "
-                + "updated_at=now() WHERE id=?", order.resultatPropose(), user.id(), id);
-
-        audit.log(user.id().toString(), "VALIDATION_RESULTAT_" + order.resultatPropose(),
-                AuditService.SUCCES, order.reference(), ip.value());
-        notifications.notify(order.clientId(), "INFO", "Résultat d'adjudication",
-                "Le résultat de votre ordre " + order.reference() + " est disponible : "
-                        + resultLabel(order.resultatPropose()) + ".", order.reference());
+        ApiException.ensure(order.resultatPropose() != null && order.resultatValideAt() == null, "aucun résultat d'adjudication en attente de validation pour cet ordre");
+        jdbc.update("UPDATE orders SET status=?, resultat_valide_par=?, resultat_valide_at=now(), " +
+                "updated_at=now() WHERE id=?", order.resultatPropose(), user.id(), id);
+        audit.log(user.id().toString(), "VALIDATION_RESULTAT_" + order.resultatPropose(), AuditService.SUCCES, order.reference(), ip.value());
+        notifications.notify(order.clientId(), "INFO", "Résultat d'adjudication", "Le résultat de votre ordre " + order.reference() + " est disponible : " + resultLabel(order.resultatPropose()) + ".", order.reference());
         return fetch(id);
     }
 
@@ -684,60 +638,45 @@ public class OrderController {
      * proposée (ORDER_RESULT_VALIDATE) ; elle repart vers l'agent pour correction.
      */
     @PostMapping("/{id}/reject-result")
-    public OrderResponse rejectResult(AuthUser user, ClientIp ip, @PathVariable UUID id,
-                                      @Valid @RequestBody RejectOrderRequest req) {
+    public OrderResponse rejectResult(AuthUser user, ClientIp ip, @PathVariable UUID id, @Valid @RequestBody RejectOrderRequest req) {
         user.require(Permission.ORDER_RESULT_VALIDATE);
         OrderResponse order = fetch(id);
-        ApiException.ensure(order.resultatPropose() != null && order.resultatValideAt() == null,
-                "aucun résultat d'adjudication en attente de validation pour cet ordre");
-
+        ApiException.ensure(order.resultatPropose() != null && order.resultatValideAt() == null, "aucun résultat d'adjudication en attente de validation pour cet ordre");
         String motif = req.motif() != null ? req.motif().trim() : "Correction demandée";
-        jdbc.update("UPDATE orders SET resultat_propose=NULL, resultat_propose_par=NULL, "
-                + "resultat_propose_at=NULL, commentaire_resultat=?, updated_at=now() WHERE id=?",
-                motif, id);
-
-        audit.log(user.id().toString(), "REJET_RESULTAT", AuditService.SUCCES,
-                order.reference(), ip.value());
+        jdbc.update("UPDATE orders SET resultat_propose=NULL, resultat_propose_par=NULL, " +
+                "resultat_propose_at=NULL, commentaire_resultat=?, updated_at=now() WHERE id=?", motif, id);
+        audit.log(user.id().toString(), "REJET_RESULTAT", AuditService.SUCCES, order.reference(), ip.value());
         if (order.validatedByAgent() != null) {
-            notifications.notify(order.validatedByAgent(), "WARN", "Adjudication à corriger",
-                    "Le résultat proposé pour l'ordre " + order.reference()
-                            + " a été refusé par le superviseur. Motif : " + motif, order.reference());
+            notifications.notify(order.validatedByAgent(), "WARN", "Adjudication à corriger", "Le résultat proposé pour l'ordre " + order.reference() + " a été refusé par le superviseur. Motif : " + motif, order.reference());
         }
         return fetch(id);
     }
 
     /** {@code POST /orders/:id/notes} — note interne d'un ordre (ORDER_VALIDATE). */
     @PostMapping("/{id}/notes")
-    public OrderResponse setNotes(AuthUser user, ClientIp ip, @PathVariable UUID id,
-                                  @Valid @RequestBody NotesRequest req) {
+    public OrderResponse setNotes(AuthUser user, ClientIp ip, @PathVariable UUID id, @Valid @RequestBody NotesRequest req) {
         user.require(Permission.ORDER_VALIDATE);
         OrderResponse order = fetch(id);
         jdbc.update("UPDATE orders SET notes=?, updated_at=now() WHERE id=?", req.notes().trim(), id);
-        audit.log(user.id().toString(), "NOTE_ORDRE", AuditService.SUCCES,
-                order.reference(), ip.value());
+        audit.log(user.id().toString(), "NOTE_ORDRE", AuditService.SUCCES, order.reference(), ip.value());
         return fetch(id);
     }
 
     /** {@code POST /orders/:id/verify-signature} — valide ou rejette la signature (ORDER_VALIDATE). */
     @PostMapping("/{id}/verify-signature")
-    public OrderResponse verifySignature(AuthUser user, ClientIp ip, @PathVariable UUID id,
-                                         @Valid @RequestBody VerifySignatureRequest req) {
+    public OrderResponse verifySignature(AuthUser user, ClientIp ip, @PathVariable UUID id, @Valid @RequestBody VerifySignatureRequest req) {
         user.require(Permission.ORDER_VALIDATE);
         OrderResponse order = fetch(id);
-        jdbc.update("UPDATE orders SET signature_verified=?, updated_at=now() WHERE id=?",
-                req.verified(), id);
+        jdbc.update("UPDATE orders SET signature_verified=?, updated_at=now() WHERE id=?", req.verified(), id);
         String action = req.verified() ? "SIGNATURE_VALIDEE" : "SIGNATURE_REJETEE";
         audit.log(user.id().toString(), action, AuditService.SUCCES, order.reference(), ip.value());
         if (!req.verified()) {
-            notifications.notify(order.clientId(), "WARN", "Signature rejetée",
-                    "La signature de votre ordre " + order.reference()
-                            + " a été rejetée. Rapprochez-vous de votre agence.", order.reference());
+            notifications.notify(order.clientId(), "WARN", "Signature rejetée", "La signature de votre ordre " + order.reference() + " a été rejetée. Rapprochez-vous de votre agence.", order.reference());
         }
         return fetch(id);
     }
 
     // ───────────────────────────── Helpers ──────────────────────────────────
-
     private OrderResponse fetch(UUID id) {
         return jdbc.query(SELECT + " WHERE o.id = ?", MAPPER, id).stream()
                 .findFirst()
@@ -770,38 +709,25 @@ public class OrderController {
 
     /**
      * Nettoie une reponse d'ordre destinee a un CLIENT (defense en profondeur) :
-     *  - masque les notes internes du back-office et l'IP de soumission ;
-     *  - masque tout resultat d'adjudication propose mais pas encore valide par
-     *    le superviseur (le statut reste EN_ATTENTE_ADJUDICATION).
+     * - masque les notes internes du back-office et l'IP de soumission ;
+     * - masque tout resultat d'adjudication propose mais pas encore valide par
+     * le superviseur (le statut reste EN_ATTENTE_ADJUDICATION).
      * La signature reste exposee au proprietaire (c'est la sienne).
      */
     private static OrderResponse scrubForClient(OrderResponse o) {
         boolean pendingResult = o.resultatValideAt() == null && o.resultatPropose() != null;
-        return new OrderResponse(o.id(), o.reference(), o.emissionId(), o.emissionCode(), o.isin(),
-                o.nature(), o.emetteur(), o.clientId(), o.clientNom(), o.compteEspeces(),
-                o.compteTitres(), o.volume(), o.montant(), o.tauxSoumis(), o.status(),
-                o.dateSoumission(), o.updatedAt(),
-                pendingResult ? null : o.montantAdjuge(),
-                pendingResult ? null : o.tauxAdjuge(),
-                pendingResult ? null : o.volumeAlloue(),
-                pendingResult ? null : o.commentaireResultat(),
-                o.motifAnnulation(), o.canal(),
-                null,                 // notes internes — jamais exposees au client
-                null,                 // ip de soumission — masquee
-                o.signatureData(), o.signatureVerified(),
-                null,                 // identifiant du valideur — masqué au client
-                null,                 // nom du valideur — masqué au client (pas de « qui a validé »)
-                o.dateValidationAgent(),
-                pendingResult ? null : o.resultatPropose(),
-                pendingResult ? null : o.resultatProposeAt(),
-                o.resultatValideAt());
+        return new OrderResponse(o.id(), o.reference(), o.emissionId(), o.emissionCode(), o.isin(), o.nature(), o.emetteur(), o.clientId(), o.clientNom(), o.compteEspeces(), o.compteTitres(), o.volume(), o.montant(), o.tauxSoumis(), o.status(), o.dateSoumission(), o.updatedAt(), pendingResult ? null : o.montantAdjuge(), pendingResult ? null : o.tauxAdjuge(), pendingResult ? null : o.volumeAlloue(), pendingResult ? null : o.commentaireResultat(), o.motifAnnulation(), o.canal(), null, // notes internes — jamais exposees au client
+                null, // ip de soumission — masquee
+                o.signatureData(), o.signatureVerified(), null, // identifiant du valideur — masqué au client
+                null, // nom du valideur — masqué au client (pas de « qui a validé »)
+                o.dateValidationAgent(), pendingResult ? null : o.resultatPropose(), pendingResult ? null : o.resultatProposeAt(), o.resultatValideAt());
     }
 
     private static String resultLabel(String status) {
         return switch (status) {
-            case "TOTALEMENT_RETENU" -> "totalement retenu";
-            case "PARTIELLEMENT_RETENU" -> "partiellement retenu";
-            case "NON_RETENU" -> "non retenu";
+            case STATUS_TOTALEMENT_RETENU -> "totalement retenu";
+            case STATUS_PARTIELLEMENT_RETENU -> "partiellement retenu";
+            case STATUS_NON_RETENU -> "non retenu";
             default -> status;
         };
     }

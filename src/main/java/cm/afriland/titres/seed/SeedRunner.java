@@ -9,9 +9,12 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 
 import cm.afriland.titres.config.AppProperties;
 import cm.afriland.titres.security.PasswordService;
@@ -29,43 +32,61 @@ import cm.afriland.titres.security.Rbac;
  * En fonctionnement normal (redemarrage du backend sans wipe du volume), ce
  * runner se contente de constater que les utilisateurs existent deja et de
  * recharger la matrice RBAC en memoire.
+ *
+ * SECURITE : le mot de passe de demonstration n'est plus code en dur. Il est lu
+ * depuis {@link AppProperties#getSeedDemoPassword()} (configurable via
+ * application-{profile}.yml ou variable d'environnement). Par defense en
+ * profondeur, ce runner refuse en outre de peupler la base si le profil actif
+ * est "prod", meme si "seedOnStart" a ete laisse actif par erreur.
  */
 @Component
 public class SeedRunner implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(SeedRunner.class);
 
-    /** Mot de passe commun aux comptes de demonstration. */
-    private static final String DEMO_PASSWORD = "Demo1234";
-
     private final JdbcTemplate jdbc;
     private final PasswordService password;
     private final AppProperties props;
     private final Rbac rbac;
+    private final Environment environment;
 
-    public SeedRunner(JdbcTemplate jdbc, PasswordService password, AppProperties props, Rbac rbac) {
+    public SeedRunner(JdbcTemplate jdbc, PasswordService password, AppProperties props, Rbac rbac,
+                      Environment environment) {
         this.jdbc = jdbc;
         this.password = password;
         this.props = props;
         this.rbac = rbac;
+        this.environment = environment;
     }
 
     @Override
     @Transactional
     public void run(ApplicationArguments args) {
         if (props.isSeedOnStart()) {
-            Long count = jdbc.queryForObject("SELECT count(*) FROM users", Long.class);
-            if (count != null && count == 0) {
-                log.info("Base vide — insertion des comptes de demonstration "
-                        + "(aucune autre donnee metier inseree).");
-                seedUsers();
-                seedJointAccount();
-                seedEmissions();
-                // Le mot de passe de demonstration n'est PAS journalise (secret).
-                log.info("Comptes de demonstration inseres (dont 1 compte-titres joint) "
-                        + "+ 2 emissions PUBLIE de demo (1 BTA, 1 OTA).");
+            if (environment.acceptsProfiles(Profiles.of("prod"))) {
+                log.warn("seedOnStart=true mais profil 'prod' actif — insertion des donnees "
+                        + "de demonstration refusee par securite.");
             } else {
-                log.info("Base deja peuplee ({} utilisateur(s)) — insertion ignoree.", count);
+                String demoPassword = props.getSeedDemoPassword();
+                if (!StringUtils.hasText(demoPassword)) {
+                    throw new IllegalStateException(
+                            "seedOnStart=true mais aucun mot de passe de demonstration configure "
+                                    + "(propriete 'app.seed-demo-password' / variable d'environnement "
+                                    + "correspondante). Insertion annulee.");
+                }
+                Long count = jdbc.queryForObject("SELECT count(*) FROM users", Long.class);
+                if (count != null && count == 0) {
+                    log.info("Base vide — insertion des comptes de demonstration "
+                            + "(aucune autre donnee metier inseree).");
+                    seedUsers(demoPassword);
+                    seedJointAccount(demoPassword);
+                    seedEmissions();
+                    // Le mot de passe de demonstration n'est PAS journalise (secret).
+                    log.info("Comptes de demonstration inseres (dont 1 compte-titres joint) "
+                            + "+ 2 emissions PUBLIE de demo (1 BTA, 1 OTA).");
+                } else {
+                    log.info("Base deja peuplee ({} utilisateur(s)) — insertion ignoree.", count);
+                }
             }
         }
         // Chargement de la matrice RBAC en memoire (table peuplee par la migration V5).
@@ -73,8 +94,8 @@ public class SeedRunner implements ApplicationRunner {
     }
 
     /** Insere uniquement les 5 comptes de demonstration. */
-    private void seedUsers() {
-        String hash = password.hash(DEMO_PASSWORD);
+    private void seedUsers(String demoPassword) {
+        String hash = password.hash(demoPassword);
         // Colonnes : email, role, nom, prenom, compte_titres, compte_especes,
         //            solde, categorie, type_compte, telephone.
         // Le telephone des clients alimente l'indice de destination de l'OTP
@@ -104,12 +125,13 @@ public class SeedRunner implements ApplicationRunner {
 
     /**
      * Compte-titres JOINT de demonstration : un titulaire principal et un
-     * co-signataire, chacun avec SON login (mot de passe {@code Demo1234}). Tout
-     * ordre passe sur ce compte requiert la double signature. Facilite la demo
-     * sans dependre de l'envoi e-mail des identifiants provisoires.
+     * co-signataire, chacun avec SON login (mot de passe issu de la
+     * configuration). Tout ordre passe sur ce compte requiert la double
+     * signature. Facilite la demo sans dependre de l'envoi e-mail des
+     * identifiants provisoires.
      */
-    private void seedJointAccount() {
-        String hash = password.hash(DEMO_PASSWORD);
+    private void seedJointAccount(String demoPassword) {
+        String hash = password.hash(demoPassword);
 
         // Titulaire principal (login + compte-titres partage).
         UUID primaryId = jdbc.queryForObject(
@@ -167,9 +189,9 @@ public class SeedRunner implements ApplicationRunner {
     }
 
     private void insertPublishedEmission(String code, String isin, String libelle, String nature,
-            String pays, LocalDate dateEmission, LocalDate dateEcheance, LocalDate dateReglement,
-            long vnu, long montantGlobal, double taux, long montantMin, String freqCoupon,
-            String mode, UUID createdBy, UUID validatedBy, OffsetDateTime now) {
+                                         String pays, LocalDate dateEmission, LocalDate dateEcheance, LocalDate dateReglement,
+                                         long vnu, long montantGlobal, double taux, long montantMin, String freqCoupon,
+                                         String mode, UUID createdBy, UUID validatedBy, OffsetDateTime now) {
         int duree = (int) ChronoUnit.DAYS.between(dateEmission, dateEcheance);
         jdbc.update("INSERT INTO emissions (code, isin, libelle, nature, pays_code, date_emission, "
                         + "ouverture_souscription, fermeture_souscription, date_echeance, date_reglement, "
