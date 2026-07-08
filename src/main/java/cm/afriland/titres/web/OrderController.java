@@ -159,6 +159,11 @@ public class OrderController {
                            double tauxSoumis, OffsetDateTime expiresAt) {
     }
 
+    /** Regroupe les paramètres nécessaires à l'insertion d'un ordre avec retry sur reference. */
+    private record OrderInsertContext(CreateOrderRequest req, UUID account, EmissionForOrder emission,
+                                      long montant, String initialStatus, String compteTitres,
+                                      String compteEspeces, String ipValue) { }
+
     private static final RowMapper<OrderResponse> MAPPER = (rs, n) -> {
         String clientNom = nomAffichage(rs.getString("client_nom"), rs.getString("client_prenom"));
         String agentNom = rs.getString("agent_nom");
@@ -367,7 +372,9 @@ public class OrderController {
         String initialStatus = joint ? "EN_ATTENTE_SIGNATURES" : STATUS_SOUMIS;
 
         String[] referenceHolder = new String[1];
-        UUID newId = insertOrderWithRetry(req, account, emission, montant, initialStatus, comptes, ip.value(), referenceHolder);
+        OrderInsertContext ctx = new OrderInsertContext(req, account, emission, montant, initialStatus,
+                comptes[0], comptes[1], ip.value());
+        UUID newId = insertOrderWithRetry(ctx, referenceHolder);
         String reference = referenceHolder[0];
 
         audit.log(user.id().toString(), "SOUMISSION_ORDRE", AuditService.SUCCES, reference, ip.value());
@@ -412,7 +419,7 @@ public class OrderController {
     private long computeMontant(int volume, long vnu, long montantMin) {
         long montant;
         try {
-            montant = Math.multiplyExact((long) volume, vnu);
+            montant = Math.multiplyExact(volume, vnu);
         } catch (ArithmeticException e) {
             throw ApiException.badRequest("Montant de l'ordre hors limites.");
         }
@@ -430,9 +437,7 @@ public class OrderController {
                 account, account);
     }
 
-    private UUID insertOrderWithRetry(CreateOrderRequest req, UUID account, EmissionForOrder emission,
-                                      long montant, String initialStatus, String[] comptes, String ipValue,
-                                      String[] reference) {
+    private UUID insertOrderWithRetry(OrderInsertContext ctx, String[] reference) {
         UUID newId = null;
         for (int attempt = 0; attempt < 5 && newId == null; attempt++) {
             reference[0] = nextOrderReference();
@@ -442,9 +447,9 @@ public class OrderController {
                                 + "taux_soumis, status, compte_especes, compte_titres, canal, ip_soumission, "
                                 + "signature_data) "
                                 + "VALUES (?,?,?,?,?,?,?,?,?,?,'EN_LIGNE',?,?) RETURNING id",
-                        UUID.class, reference[0], req.emissionId(), account, emission.isin(), req.volume(),
-                        montant, req.tauxSoumis(), initialStatus, comptes[1], comptes[0], ipValue,
-                        req.signatureData());
+                        UUID.class, reference[0], ctx.req().emissionId(), ctx.account(), ctx.emission().isin(),
+                        ctx.req().volume(), ctx.montant(), ctx.req().tauxSoumis(), ctx.initialStatus(),
+                        ctx.compteEspeces(), ctx.compteTitres(), ctx.ipValue(), ctx.req().signatureData());
             } catch (org.springframework.dao.DataIntegrityViolationException e) {
                 if (attempt == 4) throw e;
             }
@@ -503,7 +508,7 @@ public class OrderController {
         ApiException.ensure(STATUS_SOUMIS.equals(order.status()), "seul un ordre au statut « Soumis » peut être annulé");
         jdbc.update("UPDATE orders SET status='ANNULE', motif_annulation=?, updated_at=now() WHERE id=?", "Annulation à la demande du client", id);
         audit.log(user.id().toString(), "ANNULATION_ORDRE", AuditService.SUCCES, order.reference(), ip.value());
-        notifications.notify(order.clientId(), "INFO", "Ordre annulé", "Votre ordre " + order.reference() + " a été annulé.", order.reference());
+        notifications.notify(order.clientId(), "INFO", "Ordre annulé", VOTRE_ORDRE + order.reference() + " a été annulé.", order.reference());
         return fetch(id);
     }
 
@@ -539,7 +544,7 @@ public class OrderController {
         jdbc.update("UPDATE orders SET status='EN_ATTENTE_ADJUDICATION', validated_by_agent=?, " +
                 "date_validation_agent=now(), updated_at=now() WHERE id=?", user.id(), id);
         audit.log(user.id().toString(), "VALIDATION_ORDRE", AuditService.SUCCES, order.reference(), ip.value());
-        notifications.notify(order.clientId(), "INFO", "Ordre validé", "Votre ordre " + order.reference() + " est validé et en cours de traitement.", order.reference());
+        notifications.notify(order.clientId(), "INFO", "Ordre validé", VOTRE_ORDRE + order.reference() + " est validé et en cours de traitement.", order.reference());
         return fetch(id);
     }
 
@@ -553,7 +558,7 @@ public class OrderController {
         ApiException.ensure(!FINAL_STATUSES.contains(order.status()), "cet ordre est dans un statut final et ne peut plus être rejeté");
         jdbc.update("UPDATE orders SET status='ANNULE', motif_annulation=?, updated_at=now() WHERE id=?", req.motif().trim(), id);
         audit.log(user.id().toString(), "REJET_ORDRE", AuditService.SUCCES, order.reference(), ip.value());
-        notifications.notify(order.clientId(), "WARN", "Ordre rejeté", "Votre ordre " + order.reference() + " a été rejeté. Motif : " + req.motif().trim(), order.reference());
+        notifications.notify(order.clientId(), "WARN", "Ordre rejeté", VOTRE_ORDRE + order.reference() + " a été rejeté. Motif : " + req.motif().trim(), order.reference());
         return fetch(id);
     }
 
@@ -591,7 +596,7 @@ public class OrderController {
 
             audit.log(user.id().toString(), "ADJUDICATION_" + req.status(), AuditService.SUCCES, order.reference(), ip.value());
 
-            notifications.notify(order.clientId(), "INFO", "Mise à jour de votre ordre", "Votre ordre " + order.reference() + " a été traité.", order.reference());
+            notifications.notify(order.clientId(), "INFO", "Mise à jour de votre ordre", VOTRE_ORDRE + order.reference() + " a été traité.", order.reference());
             return fetch(id);
         }
 
@@ -671,7 +676,7 @@ public class OrderController {
         String action = req.verified() ? "SIGNATURE_VALIDEE" : "SIGNATURE_REJETEE";
         audit.log(user.id().toString(), action, AuditService.SUCCES, order.reference(), ip.value());
         if (!req.verified()) {
-            notifications.notify(order.clientId(), "WARN", "Signature rejetée", "La signature de votre ordre " + order.reference() + " a été rejetée. Rapprochez-vous de votre agence.", order.reference());
+            notifications.notify(order.clientId(), "WARN", "Signature rejetée", VOTRE_ORDRE + order.reference() + " a été rejetée. Rapprochez-vous de votre agence.", order.reference());
         }
         return fetch(id);
     }
