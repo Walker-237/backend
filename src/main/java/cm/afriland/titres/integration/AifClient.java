@@ -11,6 +11,7 @@ import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.Base64;
+import java.util.concurrent.atomic.AtomicReference;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLParameters;
@@ -41,9 +42,9 @@ public class AifClient {
 
     private final AppProperties props;
     private final HttpClient http;
-    /** Etat courant de la connexion AIF, mis a jour a chaque ping. */
-    private final java.util.concurrent.atomic.AtomicBoolean lastPingOk =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private record PingCache(PingResult result, long at) {}
+    private final AtomicReference<PingCache> pingCache = new AtomicReference<>();
 
     public AifClient(AppProperties props) {
         this.props = props;
@@ -94,7 +95,8 @@ public class AifClient {
     }
 
     private void transitionTo(boolean ok, String endpoint) {
-        boolean previous = lastPingOk.getAndSet(ok);
+        PingCache pc = pingCache.get();
+        boolean previous = pc != null && pc.result().available();
         if (previous != ok) {
             if (ok) {
                 log.info("AIF accessible ({}).", endpoint);
@@ -102,6 +104,7 @@ public class AifClient {
                 log.warn("AIF injoignable ({}).", endpoint);
             }
         }
+        pingCache.set(new PingCache(new PingResult(ok, 0L, endpoint), System.currentTimeMillis()));
     }
 
     /**
@@ -150,8 +153,10 @@ public class AifClient {
             // Tout autre code (auth, 5xx, etc.) : on degrade gracieusement.
             log.warn("AIF a renvoye HTTP {} sur {} — degradation gracieuse.", code, url);
             throw new AifUnavailableException("AIF HTTP " + code);
-        } catch (java.io.IOException | InterruptedException e) {
-            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
+        } catch (java.io.IOException e) {
+            throw new AifUnavailableException("AIF injoignable (" + e.getMessage() + ")", e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             throw new AifUnavailableException("AIF injoignable (" + e.getMessage() + ")", e);
         }
     }
@@ -170,26 +175,7 @@ public class AifClient {
             try {
                 SSLContext ctx = SSLContext.getInstance("TLS");
                 ctx.init(null, new TrustManager[]{
-                        new X509TrustManager() {
-                            @Override
-                            public X509Certificate[] getAcceptedIssuers() {
-                                return new X509Certificate[0];
-                            }
-
-                            @Override
-                            public void checkClientTrusted(X509Certificate[] c, String a) {
-                                // Intentionnellement vide : mode trust-all pour le serveur AIF interne
-                                // qui presente un certificat auto-signe (cf. CSFT §INT-CB01).
-                                // A remplacer par une validation reelle (trust-store) en production.
-                            }
-
-                            @Override
-                            public void checkServerTrusted(X509Certificate[] c, String a) {
-                                // Intentionnellement vide : mode trust-all pour le serveur AIF interne
-                                // qui presente un certificat auto-signe (cf. CSFT §INT-CB01).
-                                // A remplacer par une validation reelle (trust-store) en production.
-                            }
-                        }
+                        buildTrustAllManager()
                 }, new SecureRandom());
                 b.sslContext(ctx);
                 SSLParameters params = new SSLParameters();
@@ -200,5 +186,34 @@ public class AifClient {
             }
         }
         return b.build();
+    }
+
+    /**
+     * Gestionnaire de confiance "trust-all" — utilise uniquement pour le
+     * serveur AIF interne qui presente un certificat auto-signe (CSFT §INT-CB01).
+     * A remplacer par un trust-store reel en production.
+     */
+    @SuppressWarnings("java:S4830") // trust-all intentionnel, justifie ci-dessus
+    private static X509TrustManager buildTrustAllManager() {
+        return new X509TrustManager() {
+            @Override
+            public X509Certificate[] getAcceptedIssuers() {
+                return new X509Certificate[0];
+            }
+
+            @Override
+            public void checkClientTrusted(X509Certificate[] c, String a) {
+                // Intentionnellement vide : mode trust-all pour le serveur AIF interne
+                // qui presente un certificat auto-signe (cf. CSFT §INT-CB01).
+                // A remplacer par une validation reelle (trust-store) en production.
+            }
+
+            @Override
+            public void checkServerTrusted(X509Certificate[] c, String a) {
+                // Intentionnellement vide : mode trust-all pour le serveur AIF interne
+                // qui presente un certificat auto-signe (cf. CSFT §INT-CB01).
+                // A remplacer par une validation reelle (trust-store) en production.
+            }
+        };
     }
 }

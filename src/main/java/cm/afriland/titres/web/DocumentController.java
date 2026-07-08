@@ -62,6 +62,9 @@ public class DocumentController {
             + "u.nom AS client_nom, u.prenom AS client_prenom "
             + "FROM documents d JOIN users u ON u.id = d.client_id";
 
+    private static final String WHERE_ID = " WHERE d.id = ?";
+    private static final String DOCUMENT_INTROUVABLE = "Document introuvable.";
+
     private final JdbcTemplate jdbc;
     private final AuditService audit;
 
@@ -133,13 +136,13 @@ public class DocumentController {
     /** {@code GET /documents/:id} — detail avec contenu (consultation / telechargement). */
     @GetMapping("/{id}")
     public DocumentResponse get(AuthUser user, @PathVariable UUID id) {
-        DocumentResponse meta = jdbc.query(META + " WHERE d.id = ?", mapper(null), id)
+        DocumentResponse meta = jdbc.query(META + WHERE_ID, mapper(null), id)
                 .stream().findFirst()
-                .orElseThrow(() -> ApiException.notFound("Document introuvable."));
+                .orElseThrow(() -> ApiException.notFound(DOCUMENT_INTROUVABLE));
 
         // Cloisonnement : un client n'accede qu'a ses propres documents.
         if (user.isClient() && !meta.clientId().equals(user.id())) {
-            throw ApiException.notFound("Document introuvable.");
+            throw ApiException.notFound(DOCUMENT_INTROUVABLE);
         }
 
         String contenu = jdbc.queryForObject(
@@ -151,9 +154,9 @@ public class DocumentController {
             jdbc.update("UPDATE documents SET telechargements = telechargements + 1 WHERE id = ?", id);
         }
 
-        return jdbc.query(META + " WHERE d.id = ?", mapper(contenu), id)
+        return jdbc.query(META + WHERE_ID, mapper(contenu), id)
                 .stream().findFirst()
-                .orElseThrow(() -> ApiException.notFound("Document introuvable."));
+                .orElseThrow(() -> ApiException.notFound(DOCUMENT_INTROUVABLE));
     }
 
     /** {@code POST /documents} — televersement d'un livrable (DOCUMENT_UPLOAD). */
@@ -162,8 +165,21 @@ public class DocumentController {
                                                    @Valid @RequestBody CreateDocumentRequest req) {
         user.require(Permission.DOCUMENT_UPLOAD);
 
+        validateDestinataire(req.clientId());
+        String mime = resolveMime(req.mimeType());
+        validateDataUriConsistency(req.contenu(), mime);
+
+        UUID newId = insertWithUniqueReference(req, mime, user.id(), ip);
+
+        DocumentResponse row = jdbc.query(META + WHERE_ID, mapper(null), newId)
+                .stream().findFirst()
+                .orElseThrow(() -> ApiException.notFound(DOCUMENT_INTROUVABLE));
+        return ResponseEntity.status(HttpStatus.CREATED).body(row);
+    }
+
+    private void validateDestinataire(UUID clientId) {
         String destRole = jdbc.query("SELECT role FROM users WHERE id = ?",
-                        (rs, n) -> rs.getString("role"), req.clientId())
+                        (rs, n) -> rs.getString("role"), clientId)
                 .stream().findFirst().orElse(null);
         if (destRole == null) {
             throw ApiException.notFound("Client destinataire introuvable.");
@@ -171,23 +187,30 @@ public class DocumentController {
         if (!"CLIENT_PP".equals(destRole) && !"CLIENT_PM".equals(destRole)) {
             throw ApiException.badRequest("Le destinataire doit être un client.");
         }
+    }
 
+    private static String resolveMime(String mimeType) {
         // Liste blanche stricte du type MIME (anti XSS stockee via document piege).
-        String mime = req.mimeType() == null ? "application/pdf"
-                : req.mimeType().split(";")[0].trim().toLowerCase();
+        String mime = mimeType == null ? "application/pdf"
+                : mimeType.split(";")[0].trim().toLowerCase();
         ApiException.ensure(ALLOWED_MIME.contains(mime),
                 "Type de fichier non autorisé. Formats acceptés : PDF, PNG, JPEG, WEBP, CSV, XLS(X), TXT.");
+        return mime;
+    }
 
+    private static void validateDataUriConsistency(String contenu, String mime) {
         // Coherence du data-URI : son type declare doit correspondre au MIME valide.
-        String contenu = req.contenu();
-        if (contenu != null && contenu.startsWith("data:")) {
-            int comma = contenu.indexOf(',');
-            String declared = comma > 5
-                    ? contenu.substring(5, comma).split(";")[0].trim().toLowerCase() : "";
-            ApiException.ensure(declared.isEmpty() || declared.equals(mime),
-                    "Incohérence entre le type déclaré et le contenu du fichier.");
+        if (contenu == null || !contenu.startsWith("data:")) {
+            return;
         }
+        int comma = contenu.indexOf(',');
+        String declared = comma > 5
+                ? contenu.substring(5, comma).split(";")[0].trim().toLowerCase() : "";
+        ApiException.ensure(declared.isEmpty() || declared.equals(mime),
+                "Incohérence entre le type déclaré et le contenu du fichier.");
+    }
 
+    private UUID insertWithUniqueReference(CreateDocumentRequest req, String mime, UUID userId, ClientIp ip) {
         // Reference UNIQUE (DOC-AAAAMMJJ-NNNNNN) basee sur le total : sous
         // concurrence count(*)+1 peut collisionner -> retente sur conflit.
         String datePart = OffsetDateTime.now(ZoneOffset.UTC)
@@ -202,17 +225,12 @@ public class DocumentController {
                         "INSERT INTO documents (reference, type, titre, client_id, uploaded_by, mime_type, "
                                 + "taille, contenu) VALUES (?,?,?,?,?,?,?,?) RETURNING id",
                         UUID.class, reference, req.type().trim(), req.titre().trim(), req.clientId(),
-                        user.id(), mime, req.taille(), req.contenu());
+                        userId, mime, req.taille(), req.contenu());
             } catch (org.springframework.dao.DataIntegrityViolationException e) {
                 if (attempt == 4) throw e;
             }
         }
-
-        audit.log(user.id().toString(), "DEPOT_LIVRABLE", AuditService.SUCCES, reference, ip.value());
-
-        DocumentResponse row = jdbc.query(META + " WHERE d.id = ?", mapper(null), newId)
-                .stream().findFirst()
-                .orElseThrow(() -> ApiException.notFound("Document introuvable."));
-        return ResponseEntity.status(HttpStatus.CREATED).body(row);
+        audit.log(userId.toString(), "DEPOT_LIVRABLE", AuditService.SUCCES, reference, ip.value());
+        return newId;
     }
 }

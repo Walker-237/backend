@@ -25,10 +25,14 @@ public class Rbac {
 
     private static final Logger log = LoggerFactory.getLogger(Rbac.class);
 
+    private static final String ROLE_AGENT = "AGENT";
+    private static final String ROLE_SUPERVISEUR = "SUPERVISEUR";
+    private static final String ROLE_ADMIN = "ADMIN";
+
     /** Les cinq roles du systeme — 4 acteurs metier (le client investisseur
      *  se decline en PP et PM). CSFT §1.3. */
     public static final List<String> ROLES = List.of(
-            "CLIENT_PP", "CLIENT_PM", "AGENT", "SUPERVISEUR", "ADMIN");
+            "CLIENT_PP", "CLIENT_PM", ROLE_AGENT, ROLE_SUPERVISEUR, ROLE_ADMIN);
 
     /** Matrice RBAC en memoire — initialisee aux valeurs par defaut. */
     private static volatile Map<String, Set<Permission>> matrix = defaultMatrix();
@@ -47,18 +51,18 @@ public class Rbac {
         }
         // AGENT — operations courantes : il saisit l'adjudication (ORDER_RESULT)
         // mais ne la valide pas. Pas de gestion des utilisateurs internes ni audit.
-        m.put("AGENT", EnumSet.of(Permission.EMISSION_CREATE, Permission.ORDER_VALIDATE,
+        m.put(ROLE_AGENT, EnumSet.of(Permission.EMISSION_CREATE, Permission.ORDER_VALIDATE,
                 Permission.ORDER_RESULT, Permission.CLIENT_CREATE, Permission.CLIENT_MANAGE,
                 Permission.DOCUMENT_UPLOAD, Permission.ACCOUNT_BALANCE_READ));
         // SUPERVISEUR — validation : publie les emissions et VALIDE l'adjudication
         // saisie par l'agent (ORDER_RESULT_VALIDATE). Pas d'audit (reserve a l'admin).
-        m.put("SUPERVISEUR", EnumSet.of(Permission.EMISSION_CREATE, Permission.EMISSION_VALIDATE,
+        m.put(ROLE_SUPERVISEUR, EnumSet.of(Permission.EMISSION_CREATE, Permission.EMISSION_VALIDATE,
                 Permission.ORDER_VALIDATE, Permission.ORDER_RESULT_VALIDATE, Permission.CLIENT_CREATE,
                 Permission.CLIENT_MANAGE, Permission.REPORTING_READ, Permission.CONFIG_MARCHE,
                 Permission.DOCUMENT_UPLOAD, Permission.ACCOUNT_BALANCE_READ));
         // ADMIN — profils internes, audit et configuration. Ne fait AUCUNE
         // adjudication (ni saisie ni validation d'ordres). Peut publier les emissions.
-        m.put("ADMIN", EnumSet.of(Permission.EMISSION_VALIDATE, Permission.EMISSION_DELETE,
+        m.put(ROLE_ADMIN, EnumSet.of(Permission.EMISSION_VALIDATE, Permission.EMISSION_DELETE,
                 Permission.CLIENT_CREATE, Permission.CLIENT_MANAGE, Permission.USER_MANAGE,
                 Permission.AUDIT_READ, Permission.REPORTING_READ, Permission.CONFIG_MARCHE,
                 Permission.ACCOUNT_BALANCE_READ));
@@ -84,8 +88,12 @@ public class Rbac {
                 m.get(role).add(p);
             }
         }
-        matrix = m;
+        updateMatrix(m);
         log.info("Matrice RBAC chargee depuis la base");
+    }
+
+    private static void updateMatrix(Map<String, Set<Permission>> m) {
+        matrix = m;
     }
 
     /** Indique si un role detient une permission donnee (lecture memoire). */
@@ -116,7 +124,7 @@ public class Rbac {
     /** Vrai si le role correspond a un acteur interne (back-office). */
     public static boolean isStaff(String role) {
         return switch (role == null ? "" : role) {
-            case "AGENT", "SUPERVISEUR", "ADMIN" -> true;
+            case ROLE_AGENT, ROLE_SUPERVISEUR, ROLE_ADMIN -> true;
             default -> false;
         };
     }

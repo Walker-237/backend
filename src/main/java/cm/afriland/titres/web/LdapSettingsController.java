@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.RestController;
 import cm.afriland.titres.audit.AuditService;
 import cm.afriland.titres.error.ApiException;
 import cm.afriland.titres.integration.LdapSettingsService;
+import cm.afriland.titres.integration.LdapSettingsService.LdapSettingsUpdate;
 import cm.afriland.titres.security.AuthUser;
 import cm.afriland.titres.security.ClientIp;
 
@@ -69,9 +70,20 @@ public class LdapSettingsController {
         ApiException.ensure(!(ssl && startTls),
                 "SSL (LDAPS) et STARTTLS sont mutuellement exclusifs.");
 
-        settings.update(enabled, req.host(), port, ssl, startTls,
-                req.baseDn(), req.bindDn(), req.bindPassword(),
-                req.userSearchBase(), req.userSearchFilter(), user.id());
+        LdapSettingsUpdate update = new LdapSettingsUpdate(
+                enabled,
+                req.host(),
+                port,
+                ssl,
+                startTls,
+                req.baseDn(),
+                req.bindDn(),
+                req.bindPassword(),
+                req.userSearchBase(),
+                req.userSearchFilter()
+        );
+
+        settings.update(update, user.id());
 
         audit.log(user.id().toString(), "CONFIG_LDAP", AuditService.SUCCES,
                 (req.host() == null ? "-" : req.host()) + ":" + port, ip.value());

@@ -2,6 +2,7 @@ package cm.afriland.titres.notif;
 
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -29,7 +30,7 @@ public class OtpSettingsService {
 
     private final JdbcTemplate jdbc;
     private final SecretCipher cipher;
-    private volatile OtpSettings cache;
+    private final AtomicReference<OtpSettings> cache = new AtomicReference<>();
 
     public OtpSettingsService(JdbcTemplate jdbc, SecretCipher cipher) {
         this.jdbc = jdbc;
@@ -50,10 +51,16 @@ public class OtpSettingsService {
         }
     }
 
+    /** Regroupe les champs modifiables de {@link OtpSettings} pour {@link #update}. */
+    public record OtpSettingsUpdate(
+            String canal, int longueur, int ttlSecondes, int maxTentatives,
+            String smsApiUrl, String newApiKey, String smsExpediteur) {
+    }
+
     @PostConstruct
     public void reload() {
         try {
-            this.cache = jdbc.queryForObject(
+            OtpSettings loaded = jdbc.queryForObject(
                     "SELECT canal, longueur, ttl_secondes, max_tentatives, sms_api_url, "
                             + "sms_api_key_enc, sms_expediteur FROM otp_settings WHERE id = TRUE",
                     (rs, n) -> new OtpSettings(
@@ -64,32 +71,36 @@ public class OtpSettingsService {
                             rs.getString("sms_api_url"),
                             cipher.decrypt(rs.getString("sms_api_key_enc")),
                             rs.getString("sms_expediteur")));
+            cache.set(loaded);
         } catch (RuntimeException e) {
             log.warn("Parametres OTP indisponibles : {}", e.getMessage());
-            this.cache = new OtpSettings("EMAIL", 6, 300, 5, null, null, null);
+            cache.set(new OtpSettings("EMAIL", 6, 300, 5, null, null, null));
         }
     }
 
     public OtpSettings get() {
-        if (cache == null) reload();
-        return cache;
+        OtpSettings s = cache.get();
+        if (s == null) {
+            reload();
+            s = cache.get();
+        }
+        return s;
     }
 
     /** Met a jour les parametres. {@code newApiKey} null => cle conservee. */
-    public void update(String canal, int longueur, int ttlSecondes, int maxTentatives,
-                       String smsApiUrl, String newApiKey, String smsExpediteur, UUID adminId) {
+    public void update(OtpSettingsUpdate u, UUID adminId) {
         String apiKeyEnc;
-        if (newApiKey == null) {
+        if (u.newApiKey() == null) {
             apiKeyEnc = jdbc.query("SELECT sms_api_key_enc FROM otp_settings WHERE id = TRUE",
                     rs -> rs.next() ? rs.getString("sms_api_key_enc") : null);
         } else {
-            apiKeyEnc = cipher.encrypt(newApiKey);
+            apiKeyEnc = cipher.encrypt(u.newApiKey());
         }
         jdbc.update("UPDATE otp_settings SET canal=?, longueur=?, ttl_secondes=?, max_tentatives=?, "
                         + "sms_api_url=?, sms_api_key_enc=?, sms_expediteur=?, updated_at=now(), "
                         + "updated_by=? WHERE id = TRUE",
-                canal, longueur, ttlSecondes, maxTentatives, trimToNull(smsApiUrl), apiKeyEnc,
-                trimToNull(smsExpediteur), adminId);
+                u.canal(), u.longueur(), u.ttlSecondes(), u.maxTentatives(), trimToNull(u.smsApiUrl()),
+                apiKeyEnc, trimToNull(u.smsExpediteur()), adminId);
         reload();
     }
 

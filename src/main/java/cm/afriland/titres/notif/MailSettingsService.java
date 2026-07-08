@@ -3,6 +3,7 @@ package cm.afriland.titres.notif;
 import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -27,12 +28,15 @@ public class MailSettingsService {
 
     private static final Logger log = LoggerFactory.getLogger(MailSettingsService.class);
 
+    private static final String SMTP_TIMEOUT_MS = "10000";
+    private static final String DIV_CLOSE = "</div>";
+
     private final JdbcTemplate jdbc;
     private final SecretCipher cipher;
     private final cm.afriland.titres.config.AppProperties props;
 
     /** Cache des parametres courants (mot de passe en clair, jamais serialise). */
-    private volatile MailSettings cache;
+    private final AtomicReference<MailSettings> cache = new AtomicReference<>();
 
     public MailSettingsService(JdbcTemplate jdbc, SecretCipher cipher,
                                cm.afriland.titres.config.AppProperties props) {
@@ -57,10 +61,19 @@ public class MailSettingsService {
         }
     }
 
+    /** Parametres de mise a jour ; regroupes en record pour eviter un trop grand
+     *  nombre de parametres sur {@link #update(MailSettingsUpdate, UUID)}. */
+    public record MailSettingsUpdate(
+            String host, int port, String username, String newPassword,
+            String fromAddress, String fromName,
+            boolean auth, boolean starttls, boolean enabled,
+            String logoUrl, String signature) {
+    }
+
     @PostConstruct
     public void reload() {
         try {
-            this.cache = jdbc.queryForObject(
+            MailSettings loaded = jdbc.queryForObject(
                     "SELECT host, port, username, password_enc, from_address, from_name, "
                             + "auth, starttls, enabled, logo_url, signature FROM mail_settings WHERE id = TRUE",
                     (rs, n) -> new MailSettings(
@@ -79,11 +92,12 @@ public class MailSettingsService {
                             rs.getBoolean("enabled"),
                             rs.getString("logo_url"),
                             rs.getString("signature")));
+            cache.set(loaded);
         } catch (RuntimeException e) {
             log.warn("Parametres de messagerie indisponibles : {}", e.getMessage());
-            this.cache = new MailSettings(null, 587, null, null,
+            cache.set(new MailSettings(null, 587, null, null,
                     "no-reply@afriland.cm", "Afriland First Bank - DFT", true, true, false,
-                    null, null);
+                    null, null));
         }
     }
 
@@ -102,8 +116,12 @@ public class MailSettingsService {
     public MailSettings get() {
         MailSettings env = envOverride();
         if (env != null) return env;
-        if (cache == null) reload();
-        return cache;
+        MailSettings s = cache.get();
+        if (s == null) {
+            reload();
+            s = cache.get();
+        }
+        return s;
     }
 
     /** Vrai si la config SMTP provient de l'environnement (prioritaire sur la base). */
@@ -127,9 +145,13 @@ public class MailSettingsService {
             from = (user != null && !user.isBlank()) ? user : from;
         }
         // Habillage (logo/signature) toujours lu depuis la base.
-        if (cache == null) reload();
-        String logoUrl = cache != null ? cache.logoUrl() : null;
-        String signature = cache != null ? cache.signature() : null;
+        MailSettings current = cache.get();
+        if (current == null) {
+            reload();
+            current = cache.get();
+        }
+        String logoUrl = current != null ? current.logoUrl() : null;
+        String signature = current != null ? current.signature() : null;
         return new MailSettings(
                 props.getSmtpHost(), props.getSmtpPort(), trimToNull(user),
                 (pass == null || pass.isBlank()) ? null : pass,
@@ -146,26 +168,23 @@ public class MailSettingsService {
      * Met a jour les parametres. Si {@code newPassword} est {@code null}, le mot
      * de passe existant est conserve ; s'il est vide explicitement, il est efface.
      */
-    public void update(String host, int port, String username, String newPassword,
-                       String fromAddress, String fromName,
-                       boolean auth, boolean starttls, boolean enabled,
-                       String logoUrl, String signature, UUID adminId) {
+    public void update(MailSettingsUpdate u, UUID adminId) {
         // Conserver l'ancien secret si aucun nouveau n'est fourni (null).
         String passwordEnc;
-        if (newPassword == null) {
+        if (u.newPassword() == null) {
             passwordEnc = jdbc.query("SELECT password_enc FROM mail_settings WHERE id = TRUE",
                     rs -> rs.next() ? rs.getString("password_enc") : null);
         } else {
-            passwordEnc = cipher.encrypt(newPassword); // vide -> null (efface)
+            passwordEnc = cipher.encrypt(u.newPassword()); // vide -> null (efface)
         }
 
         jdbc.update(
                 "UPDATE mail_settings SET host = ?, port = ?, username = ?, password_enc = ?, "
                         + "from_address = ?, from_name = ?, auth = ?, starttls = ?, enabled = ?, "
                         + "logo_url = ?, signature = ?, updated_at = now(), updated_by = ? WHERE id = TRUE",
-                trimToNull(host), port, trimToNull(username), passwordEnc,
-                trimToNull(fromAddress), trimToNull(fromName), auth, starttls, enabled,
-                trimToNull(logoUrl), trimToNull(signature), adminId);
+                trimToNull(u.host()), u.port(), trimToNull(u.username()), passwordEnc,
+                trimToNull(u.fromAddress()), trimToNull(u.fromName()), u.auth(), u.starttls(), u.enabled(),
+                trimToNull(u.logoUrl()), trimToNull(u.signature()), adminId);
         reload();
     }
 
@@ -177,13 +196,13 @@ public class MailSettingsService {
         sender.setPort(s.port());
         if (s.username() != null) sender.setUsername(s.username());
         if (s.password() != null) sender.setPassword(s.password());
-        Properties props = sender.getJavaMailProperties();
-        props.put("mail.transport.protocol", "smtp");
-        props.put("mail.smtp.auth", String.valueOf(s.auth()));
-        props.put("mail.smtp.starttls.enable", String.valueOf(s.starttls()));
-        props.put("mail.smtp.timeout", "10000");
-        props.put("mail.smtp.connectiontimeout", "10000");
-        props.put("mail.smtp.writetimeout", "10000");
+        Properties mailProps = sender.getJavaMailProperties();
+        mailProps.put("mail.transport.protocol", "smtp");
+        mailProps.put("mail.smtp.auth", String.valueOf(s.auth()));
+        mailProps.put("mail.smtp.starttls.enable", String.valueOf(s.starttls()));
+        mailProps.put("mail.smtp.timeout", SMTP_TIMEOUT_MS);
+        mailProps.put("mail.smtp.connectiontimeout", SMTP_TIMEOUT_MS);
+        mailProps.put("mail.smtp.writetimeout", SMTP_TIMEOUT_MS);
         return sender;
     }
 
@@ -223,16 +242,16 @@ public class MailSettingsService {
         String signature = get().signature();
         String footer = (signature == null || signature.isBlank()) ? "" :
                 "<div style=\"padding:16px 24px;border-top:1px solid #eee;color:#777;"
-                        + "font-size:12px;line-height:1.5;\">" + signature + "</div>";
+                        + "font-size:12px;line-height:1.5;\">" + signature + DIV_CLOSE;
         return "<div style=\"font-family:Arial,Helvetica,sans-serif;max-width:600px;margin:0 auto;"
                 + "border:1px solid #eee;border-radius:8px;overflow:hidden;\">"
                 + "<div style=\"text-align:center;padding:20px;border-bottom:3px solid #c8102e;\">"
                 + "<img src=\"" + logo + "\" alt=\"Afriland First Bank\" style=\"max-height:56px;\"/>"
-                + "</div>"
+                + DIV_CLOSE
                 + "<div style=\"padding:24px;color:#333;font-size:14px;line-height:1.6;\">"
-                + contentHtml + "</div>"
+                + contentHtml + DIV_CLOSE
                 + footer
-                + "</div>";
+                + DIV_CLOSE;
     }
 
     private static String trimToNull(String v) {

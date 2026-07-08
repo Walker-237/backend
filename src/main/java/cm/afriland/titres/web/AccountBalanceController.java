@@ -18,6 +18,7 @@ import cm.afriland.titres.integration.AifUnavailableException;
 import cm.afriland.titres.security.AuthUser;
 import cm.afriland.titres.security.ClientIp;
 import cm.afriland.titres.security.Permission;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Module 9 — Consultation de solde via Amplitude/AIF (CSFT §INT-CB01 et §M3-S03).
@@ -35,12 +36,13 @@ public class AccountBalanceController {
     /** Duree de cache du ping AIF — evite de marteler le serveur a chaque rendu. */
     private static final long PING_CACHE_MS = 15_000L;
 
+    private static final String ACTION_CONSULTATION_SOLDE_AIF = "CONSULTATION_SOLDE_AIF";
+
     private final AifClient aif;
     private final AuditService audit;
 
-    /** Dernier ping AIF — cache leger partage entre tous les acteurs BO. */
-    private volatile AifClient.PingResult cachedPing;
-    private volatile long cachedPingAt;
+    private record PingCache(AifClient.PingResult result, long at) {}
+    private final AtomicReference<PingCache> pingCache = new AtomicReference<>();
 
     public AccountBalanceController(AifClient aif, AuditService audit) {
         this.aif = aif;
@@ -84,11 +86,13 @@ public class AccountBalanceController {
         ApiException.ensure(!user.isClient(),
                 "Statut Amplitude reserve au back-office.");
         long now = System.currentTimeMillis();
-        AifClient.PingResult ping = cachedPing;
-        if (ping == null || now - cachedPingAt > PING_CACHE_MS) {
+        PingCache pc = pingCache.get();
+        AifClient.PingResult ping;
+        if (pc == null || now - pc.at() > PING_CACHE_MS) {
             ping = aif.ping();
-            cachedPing = ping;
-            cachedPingAt = now;
+            pingCache.set(new PingCache(ping, now));
+        } else {
+            ping = pc.result();
         }
         return new HealthResponse(ping.available(), ping.latencyMs(), ping.endpoint());
     }
@@ -106,14 +110,14 @@ public class AccountBalanceController {
         try {
             String json = aif.getJson("/", Map.of("X-SBS-account", accountNumber));
             List<AccountBalance> accounts = parseList(json);
-            audit.log(user.id().toString(), "CONSULTATION_SOLDE_AIF",
+            audit.log(user.id().toString(), ACTION_CONSULTATION_SOLDE_AIF,
                     AuditService.SUCCES, accountNumber, ip.value());
             return new AccountBalanceListResponse(accounts, accounts.size(), BalanceStatus.OK);
         } catch (AifUnavailableException e) {
             // Degradation gracieuse : la plateforme reste fonctionnelle si AIF
             // est indisponible. L'echec est trace, mais la reponse reste 200
             // avec un statut UNAVAILABLE plutot qu'une erreur HTTP.
-            audit.log(user.id().toString(), "CONSULTATION_SOLDE_AIF",
+            audit.log(user.id().toString(), ACTION_CONSULTATION_SOLDE_AIF,
                     AuditService.ECHEC, accountNumber, ip.value());
             return new AccountBalanceListResponse(List.of(), 0, BalanceStatus.UNAVAILABLE);
         }
@@ -139,12 +143,12 @@ public class AccountBalanceController {
         try {
             String json = aif.getJson("/" + accountId, Map.of());
             AccountBalance balance = parseSingle(json);
-            audit.log(user.id().toString(), "CONSULTATION_SOLDE_AIF",
+            audit.log(user.id().toString(), ACTION_CONSULTATION_SOLDE_AIF,
                     AuditService.SUCCES, accountId, ip.value());
             return balance;
         } catch (AifUnavailableException e) {
             // Degradation gracieuse : on renvoie un detail vide plutot qu'une erreur HTTP.
-            audit.log(user.id().toString(), "CONSULTATION_SOLDE_AIF",
+            audit.log(user.id().toString(), ACTION_CONSULTATION_SOLDE_AIF,
                     AuditService.ECHEC, accountId, ip.value());
             return new AccountBalance(accountId, branch, currency, account, suffix,
                     null, null, null, null, null, null);
@@ -164,16 +168,16 @@ public class AccountBalanceController {
 
     /** Le numero de compte doit etre alphanumerique (eventuellement espaces). */
     private static void validateAccountNumber(String accountNumber) {
-        ApiException.ensure(accountNumber != null && accountNumber.length() >= 3,
-                "Numero de compte invalide (minimum 3 caracteres).");
-        ApiException.ensure(accountNumber.length() <= 40,
-                "Numero de compte trop long.");
+        ApiException.ensure(accountNumber != null, "Numero de compte invalide (minimum 3 caracteres).");
+        ApiException.ensure(accountNumber.length() >= 3 && accountNumber.length() <= 40,
+                "Numero de compte invalide (minimum 3, maximum 40 caractères).");
         ApiException.ensure(accountNumber.matches("[A-Za-z0-9 ._-]+"),
                 "Numero de compte invalide.");
     }
 
     private static void validateSegment(String label, String value) {
-        ApiException.ensure(value != null && value.length() >= 1 && value.length() <= 20,
+        ApiException.ensure(value != null, "Segment " + label + " invalide.");
+        ApiException.ensure(value.length() >= 1 && value.length() <= 20,
                 "Segment " + label + " invalide.");
         ApiException.ensure(value.matches("[A-Za-z0-9._-]+"),
                 "Segment " + label + " invalide.");

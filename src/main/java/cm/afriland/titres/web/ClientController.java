@@ -13,6 +13,7 @@ import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.jdbc.core.namedparam.MapSqlParameterSource;
 import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
 import org.springframework.transaction.annotation.Transactional;
@@ -56,6 +57,26 @@ public class ClientController {
      *  defaut a partir du compte utilisateur (`raison_sociale` = nom prenom,
      *  type derive du role, statut ACTIF, date d'ouverture inconnue). */
     private static final String CLIENT_ROLES = "('CLIENT_PP','CLIENT_PM')";
+
+    private static final String AND_USER_ID = " AND u.id = ?";
+    private static final String CLIENT_INTROUVABLE = "Client introuvable.";
+    private static final String ROLE_CLIENT_PM = "CLIENT_PM";
+    private static final String CATEGORIE_QUALIFIE = "QUALIFIE";
+    private static final String CATEGORIE_NON_QUALIFIE = "NON_QUALIFIE";
+    private static final String STATUT_ACTIF = "ACTIF";
+    private static final String STATUT_BLOQUE = "BLOQUE";
+    private static final String STATUT_SUSPENDU = "SUSPENDU";
+    private static final String STATUT_CLOTURE = "CLOTURE";
+    private static final Set<String> STATUTS_VALIDES =
+            Set.of(STATUT_ACTIF, STATUT_BLOQUE, STATUT_SUSPENDU, STATUT_CLOTURE);
+    private static final String COL_USER_ID = "user_id";
+
+    private static final String TYPE_TITULAIRE = "TITULAIRE";
+    private static final String TYPE_CONSERVATION = "CONSERVATION";
+    private static final String LIBELLE_CONSERVATION_DEFAUT = "Compte de conservation";
+    private static final String TYPE_COMPTE_JOINT = "JOINT";
+    private static final String TYPE_COMPTE_INDIVIS = "INDIVIS";
+    private static final String PAYS_DEFAUT = "Cameroun";
 
     /** Generateur pseudo-aleatoire cryptographiquement sur, utilise pour la
      *  generation des numeros de compte (identifiants bancaires) afin d'eviter
@@ -147,6 +168,13 @@ public class ClientController {
                                Long soldeEspecesInitial) {
     }
 
+    record UpdateClientRequest(String raisonSociale, String rccm, String categorie,
+                               String typeCompte, String statut, String telephone,
+                               String email, String compteTitres, String compteEspecesLie,
+                               ReqAdresse adresse, List<ReqContact> signataires,
+                               List<ReqSousCompte> sousComptes) {
+    }
+
     // ───────────────────────────── Handlers ─────────────────────────────────
 
     /** {@code GET /clients} — liste des comptes investisseurs (CLIENT_MANAGE). */
@@ -158,12 +186,12 @@ public class ClientController {
         Pagination pg = Pagination.of(page, size);
 
         List<UserProfile> data = jdbc.query(
-                        "SELECT " + UserRow.COLUMNS + " FROM users WHERE role IN ('CLIENT_PP','CLIENT_PM') "
-                                + "ORDER BY nom, prenom LIMIT ? OFFSET ?",
+                        "SELECT " + UserRow.COLUMNS + " FROM users WHERE role IN " + CLIENT_ROLES
+                                + " ORDER BY nom, prenom LIMIT ? OFFSET ?",
                         UserRow.MAPPER, pg.limit(), pg.offset())
                 .stream().map(UserRow::toProfile).toList();
         long total = jdbc.queryForObject(
-                "SELECT count(*) FROM users WHERE role IN ('CLIENT_PP','CLIENT_PM')", Long.class);
+                "SELECT count(*) FROM users WHERE role IN " + CLIENT_ROLES, Long.class);
         return pg.build(data, total);
     }
 
@@ -186,11 +214,10 @@ public class ClientController {
     /** {@code GET /clients/me} — dossier du client connecte (solde masque). */
     @GetMapping("/me")
     public ClientDossier myDossier(AuthUser user) {
-        ClientDossier dossier = loadDossiers(PROFILE_SELECT + " AND u.id = ?", user.id())
+        ClientDossier dossier = loadDossiers(PROFILE_SELECT + AND_USER_ID, user.id())
                 .stream()
                 .findFirst()
-                .orElseThrow(() -> ApiException.notFound(
-                        "Aucun dossier client rattaché à ce compte."));
+                .orElseThrow(() -> ApiException.notFound(CLIENT_INTROUVABLE));
         return scrubBalanceForClient(dossier, user);
     }
 
@@ -201,9 +228,9 @@ public class ClientController {
         if (staff) {
             user.require(Permission.CLIENT_MANAGE);
         }
-        ClientDossier dossier = loadDossiers(PROFILE_SELECT + " AND u.id = ?", id).stream()
+        ClientDossier dossier = loadDossiers(PROFILE_SELECT + AND_USER_ID, id).stream()
                 .findFirst()
-                .orElseThrow(() -> ApiException.notFound("Client introuvable."));
+                .orElseThrow(() -> ApiException.notFound(CLIENT_INTROUVABLE));
         return staff ? dossier : scrubBalanceForClient(dossier, user);
     }
 
@@ -229,147 +256,41 @@ public class ClientController {
                                                       @RequestBody CreateClientRequest req) {
         creator.require(Permission.CLIENT_MANAGE);
 
-        String typePersonne = req.type() == null ? "" : req.type().trim().toUpperCase();
-        ApiException.ensure("PP".equals(typePersonne) || "PM".equals(typePersonne),
-                "type de client invalide (PP ou PM)");
-        ApiException.ensure(req.raisonSociale() != null && !req.raisonSociale().trim().isEmpty(),
-                "raison sociale requise");
-        ApiException.ensure(req.signataires() != null && !req.signataires().isEmpty(),
-                "au moins un signataire requis");
-        ApiException.ensure(req.sousComptes() != null && !req.sousComptes().isEmpty(),
-                "au moins un sous-compte titres requis");
-
-        String role = "PP".equals(typePersonne) ? "CLIENT_PP" : "CLIENT_PM";
-        String categorie = "QUALIFIE".equals(req.categorie()) ? "QUALIFIE" : "NON_QUALIFIE";
+        String typePersonne = validateCreateRequest(req);
+        String role = "PP".equals(typePersonne) ? "CLIENT_PP" : ROLE_CLIENT_PM;
+        String categorie = CATEGORIE_QUALIFIE.equals(req.categorie()) ? CATEGORIE_QUALIFIE : CATEGORIE_NON_QUALIFIE;
         String typeCompte = (req.typeCompte() != null && !req.typeCompte().trim().isEmpty())
                 ? req.typeCompte() : "INDIVIDUEL";
 
         ReqContact first = req.signataires().get(0);
-        String email = (first.email() == null ? "" : first.email().trim().toLowerCase());
-        ApiException.ensure(email.contains("@"),
-                "Le premier signataire doit avoir un e-mail valide.");
+        String email = normalizeAndCheckFirstSignataireEmail(first);
+        boolean firstHasPhone = hasPhone(first);
+        ApiException.ensure(firstHasPhone, "le numéro de téléphone du premier signataire est requis");
+        validateSignatairesAndSousComptes(req);
 
-        Long exists = jdbc.queryForObject(
-                "SELECT count(*) FROM users WHERE email = ?", Long.class, email);
-        ApiException.ensure(exists == 0, "un compte existe déjà avec cet e-mail");
-
-        ApiException.ensure(first.nom() != null && !first.nom().trim().isEmpty(),
-                "le nom du premier signataire est requis");
-        boolean firstHasPhone =
-                (first.telephonePortable() != null && !first.telephonePortable().trim().isEmpty())
-                        || (first.telephoneBureau() != null && !first.telephoneBureau().trim().isEmpty());
-        ApiException.ensure(firstHasPhone,
-                "le numéro de téléphone du premier signataire est requis");
-        for (ReqContact c : req.signataires()) {
-            ApiException.ensure(c.nom() != null && !c.nom().trim().isEmpty(),
-                    "le nom de chaque signataire est requis");
+        boolean isPm = "PM".equals(typePersonne);
+        String nom = isPm ? req.raisonSociale().trim() : first.nom().trim();
+        String prenom = null;
+        if (!isPm) {
+            prenom = first.prenom() == null ? null : first.prenom().trim();
         }
-        for (ReqSousCompte s : req.sousComptes()) {
-            ApiException.ensure(s.numero() != null && !s.numero().trim().isEmpty(),
-                    "le numéro de chaque sous-compte titres est requis");
-        }
+        String telephone = resolveTelephone(first, firstHasPhone);
 
         String compteTitres = generateUniqueAccount();
-        String compteEspeces = (req.compteEspecesLie() != null
-                && !req.compteEspecesLie().trim().isEmpty())
+        String compteEspeces = (req.compteEspecesLie() != null && !req.compteEspecesLie().trim().isEmpty())
                 ? req.compteEspecesLie().trim()
                 : generateUniqueAccount(compteTitres);
         long solde = Math.max(0, req.soldeEspecesInitial() == null ? 0 : req.soldeEspecesInitial());
 
         String motDePasseInitial = Tokens.generatePassword();
-        String passwordHash = password.hash(motDePasseInitial);
+        UUID userId = insertNewClient(req, typePersonne, role, categorie, typeCompte, email,
+                nom, prenom, telephone, compteTitres, compteEspeces, solde, motDePasseInitial, creator.id());
 
-        String telephone = first.telephonePortable() != null && !first.telephonePortable().isBlank()
-                ? first.telephonePortable().trim()
-                : (first.telephoneBureau() != null ? first.telephoneBureau().trim() : null);
-
-        String nom = "PM".equals(typePersonne)
-                ? req.raisonSociale().trim() : first.nom().trim();
-        String prenom = "PM".equals(typePersonne)
-                ? null : (first.prenom() == null ? null : first.prenom().trim());
-
-        UUID userId = jdbc.queryForObject(
-                "INSERT INTO users (email, password_hash, role, nom, prenom, compte_titres, "
-                        + "compte_especes, solde, categorie, type_compte, telephone, "
-                        + "must_change_password, initial_password_enc) "
-                        + "VALUES (?,?,?,?,?,?,?,?,?,?,?, TRUE, ?) RETURNING id",
-                UUID.class, email, passwordHash, role, nom, prenom, compteTitres, compteEspeces,
-                solde, categorie, typeCompte, telephone, cipher.encrypt(motDePasseInitial));
-
-        jdbc.update("INSERT INTO client_profiles (user_id, type_personne, raison_sociale, rccm, "
-                        + "compte_statut, created_by) VALUES (?,?,?,?, 'ACTIF', ?)",
-                userId, typePersonne, req.raisonSociale().trim(),
-                trimToNull(req.rccm()), creator.id());
-
-        ReqAdresse a = req.adresse();
-        if (a != null && a.rue() != null && !a.rue().trim().isEmpty()) {
-            String defaultKind = "PM".equals(typePersonne) ? "SIEGE" : "DOMICILE";
-            jdbc.update("INSERT INTO client_adresses (user_id, type, residence, rue, code_postal, "
-                            + "ville, pays, ordre) VALUES (?,?,?,?,?,?,?,0)",
-                    userId, a.type() != null ? a.type() : defaultKind, a.residence(),
-                    a.rue().trim(), a.codePostal(),
-                    a.ville() != null ? a.ville().trim() : "",
-                    a.pays() != null ? a.pays().trim() : "Cameroun");
-        }
-
-        List<ReqContact> signataires = req.signataires();
-        for (int i = 0; i < signataires.size(); i++) {
-            ReqContact c = signataires.get(i);
-            jdbc.update("INSERT INTO client_contacts (user_id, type, nom, prenom, civilite, fonction, "
-                            + "telephone_portable, telephone_domicile, telephone_bureau, email, whatsapp, "
-                            + "piece_identite, numero_piece, date_validite_piece, lien_parente, ordre) "
-                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    userId, c.type() != null ? c.type() : "TITULAIRE", c.nom().trim(),
-                    trimToNull(c.prenom()), c.civilite(), c.fonction(), c.telephonePortable(),
-                    c.telephoneDomicile(), c.telephoneBureau(), c.email(), c.whatsapp(),
-                    c.pieceIdentite(), c.numeroPiece(), c.dateValiditePiece(), c.lienParente(), i);
-        }
-
-        List<ReqSousCompte> sousComptes = req.sousComptes();
-        for (int i = 0; i < sousComptes.size(); i++) {
-            ReqSousCompte s = sousComptes.get(i);
-            LocalDate dateOuv;
-            try {
-                dateOuv = s.dateOuverture() != null
-                        ? LocalDate.parse(s.dateOuverture()) : LocalDate.now();
-            } catch (RuntimeException e) {
-                dateOuv = LocalDate.now();
-            }
-            jdbc.update("INSERT INTO sous_comptes_titres (user_id, numero, libelle, type, statut, "
-                            + "date_ouverture, positions_count, valeur_totale, observations, ordre) "
-                            + "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    userId, s.numero().trim(),
-                    (s.libelle() != null && !s.libelle().trim().isEmpty())
-                            ? s.libelle().trim() : "Compte de conservation",
-                    s.type() != null ? s.type() : "CONSERVATION",
-                    s.statut() != null ? s.statut() : "ACTIF", dateOuv,
-                    Math.max(0, s.positionsCount() == null ? 0 : s.positionsCount()),
-                    Math.max(0, s.valeurTotale() == null ? 0 : s.valeurTotale()),
-                    trimToNull(s.observations()), i);
-        }
-
-        if ("JOINT".equals(typeCompte) || "INDIVIS".equals(typeCompte)) {
-            for (int i = 1; i < signataires.size(); i++) {
-                ReqContact cs = signataires.get(i);
-                String csEmail = cs.email() == null ? "" : cs.email().trim().toLowerCase();
-                if (!csEmail.contains("@")) continue;
-                Long taken = jdbc.queryForObject("SELECT count(*) FROM users WHERE email = ?",
-                        Long.class, csEmail);
-                if (taken != null && taken > 0) continue;
-                String csPwd = Tokens.generatePassword();
-                String csTel = cs.telephonePortable() != null && !cs.telephonePortable().isBlank()
-                        ? cs.telephonePortable().trim()
-                        : (cs.telephoneBureau() != null ? cs.telephoneBureau().trim() : null);
-                String csNom = cs.nom().trim();
-                String csPrenom = cs.prenom() == null ? null : cs.prenom().trim();
-                jdbc.update("INSERT INTO users (email, password_hash, role, nom, prenom, telephone, "
-                                + "account_holder_id, must_change_password, initial_password_enc) "
-                                + "VALUES (?,?,?,?,?,?,?, TRUE, ?)",
-                        csEmail, password.hash(csPwd), role, csNom, csPrenom, csTel, userId,
-                        cipher.encrypt(csPwd));
-                String csNomComplet = csPrenom != null ? csNom + " " + csPrenom : csNom;
-                credentials.sendInitialPassword(csEmail, csTel, csNomComplet, csPwd, true);
-            }
+        insertAdresse(userId, req.adresse(), isPm);
+        insertSignataires(userId, req.signataires());
+        insertSousComptes(userId, req.sousComptes());
+        if (TYPE_COMPTE_JOINT.equals(typeCompte) || TYPE_COMPTE_INDIVIS.equals(typeCompte)) {
+            createJointSignatories(req.signataires(), role, userId);
         }
 
         audit.log(creator.id().toString(), "CREATION_CLIENT_" + typePersonne,
@@ -378,9 +299,8 @@ public class ClientController {
         String nomComplet = prenom != null ? nom + " " + prenom : nom;
         credentials.sendInitialPassword(email, telephone, nomComplet, motDePasseInitial, true);
 
-        ClientDossier dossier = loadDossiers(PROFILE_SELECT + " AND u.id = ?", userId)
-                .stream()
-                .findFirst()
+        ClientDossier dossier = loadDossiers(PROFILE_SELECT + AND_USER_ID, userId)
+                .stream().findFirst()
                 .orElseThrow(() -> new IllegalStateException("dossier introuvable après création"));
         return ResponseEntity.status(HttpStatus.CREATED).body(dossier);
     }
@@ -393,20 +313,17 @@ public class ClientController {
 
         String role = jdbc.query("SELECT role FROM users WHERE id = ? AND role IN " + CLIENT_ROLES,
                 rs -> rs.next() ? rs.getString(1) : null, id);
-        ApiException.ensure(role != null, "Client introuvable.");
-        boolean pm = "CLIENT_PM".equals(role);
+        ApiException.ensure(role != null, CLIENT_INTROUVABLE);
+        boolean pm = ROLE_CLIENT_PM.equals(role);
 
         String categorie = trimToNull(req.categorie());
-        if (categorie != null) {
-            ApiException.ensure("QUALIFIE".equals(categorie) || "NON_QUALIFIE".equals(categorie),
-                    "catégorie invalide (QUALIFIE ou NON_QUALIFIE)");
-        }
+        validateCategorie(categorie);
         String compteStatut = trimToNull(req.statut());
+        validateCompteStatut(compteStatut);
+        String usersStatut = null;
         if (compteStatut != null) {
-            ApiException.ensure(Set.of("ACTIF", "BLOQUE", "SUSPENDU", "CLOTURE").contains(compteStatut),
-                    "statut invalide (ACTIF, BLOQUE, SUSPENDU ou CLOTURE)");
+            usersStatut = STATUT_ACTIF.equals(compteStatut) ? STATUT_ACTIF : STATUT_SUSPENDU;
         }
-        String usersStatut = compteStatut == null ? null : ("ACTIF".equals(compteStatut) ? "ACTIF" : "SUSPENDU");
 
         String email = normalizeNewEmail(req.email(), id);
         String telephone = trimToNull(req.telephone());
@@ -414,6 +331,153 @@ public class ClientController {
         String rccm = trimToNull(req.rccm());
         String typeCompte = trimToNull(req.typeCompte());
 
+        checkAccountsFree(req, id);
+
+        List<ReqContact> sigs = req.signataires();
+        String nomEff = pm ? raisonSociale : null;
+        String prenomEff = null;
+        SignataireOverride ov = resolveFirstSignataire(sigs, pm, id, email, telephone);
+        email = ov.email();
+        telephone = ov.telephone();
+        if (!pm && ov.nom() != null) {
+            nomEff = ov.nom();
+            prenomEff = ov.prenom();
+        }
+
+        List<ReqSousCompte> scs = req.sousComptes();
+        validateSousComptes(scs);
+
+        applyClientUpdate(id, raisonSociale, rccm, compteStatut, categorie, typeCompte, telephone,
+                email, usersStatut, req.compteTitres() != null ? trimToNull(req.compteTitres()) : null,
+                req.compteEspecesLie() != null ? trimToNull(req.compteEspecesLie()) : null, nomEff, prenomEff);
+
+        if (sigs != null) {
+            jdbc.update("DELETE FROM client_contacts WHERE user_id = ?", id);
+            insertSignataires(id, sigs);
+        } else if (telephone != null || email != null) {
+            jdbc.update("UPDATE client_contacts SET telephone_portable = COALESCE(?, telephone_portable), "
+                            + "email = COALESCE(?, email) WHERE user_id = ? AND ordre = 0",
+                    telephone, email, id);
+        }
+        if (scs != null) {
+            jdbc.update("DELETE FROM sous_comptes_titres WHERE user_id = ?", id);
+            insertSousComptes(id, scs);
+        }
+
+        ReqAdresse a = req.adresse();
+        if (a != null && a.rue() != null && !a.rue().trim().isEmpty()) {
+            insertOrUpdateAdresse(id, a, pm);
+        }
+
+        audit.log(user.id().toString(), "MODIFICATION_CLIENT", AuditService.SUCCES, id.toString(), ip.value());
+        return loadDossiers(PROFILE_SELECT + AND_USER_ID, id).stream().findFirst()
+                .orElseThrow(() -> new IllegalStateException("dossier introuvable après mise à jour"));
+    }
+
+    @DeleteMapping("/{id}")
+    @Transactional
+    public ClientDossier deactivateClient(AuthUser user, ClientIp ip, @PathVariable UUID id) {
+        user.require(Permission.CLIENT_MANAGE);
+        String role = jdbc.query("SELECT role FROM users WHERE id = ? AND role IN " + CLIENT_ROLES,
+                rs -> rs.next() ? rs.getString(1) : null, id);
+        ApiException.ensure(role != null, CLIENT_INTROUVABLE);
+
+        ensureProfileRow(id);
+        jdbc.update("UPDATE client_profiles SET compte_statut = 'CLOTURE' WHERE user_id = ?", id);
+        jdbc.update("UPDATE users SET statut = 'SUSPENDU' WHERE id = ?", id);
+        audit.log(user.id().toString(), "DESACTIVATION_CLIENT", AuditService.SUCCES, id.toString(), ip.value());
+        return loadDossiers(PROFILE_SELECT + AND_USER_ID, id).stream().findFirst()
+                .orElseThrow(() -> new IllegalStateException("dossier introuvable après désactivation"));
+    }
+
+    // ───────────────────────────── Helpers ──────────────────────────────────
+
+    private String validateCreateRequest(CreateClientRequest req) {
+        String typePersonne = req.type() == null ? "" : req.type().trim().toUpperCase();
+        ApiException.ensure("PP".equals(typePersonne) || "PM".equals(typePersonne),
+                "type de client invalide (PP ou PM)");
+        ApiException.ensure(req.raisonSociale() != null && !req.raisonSociale().trim().isEmpty(),
+                "raison sociale requise");
+        ApiException.ensure(req.signataires() != null && !req.signataires().isEmpty(),
+                "au moins un signataire requis");
+        ApiException.ensure(req.sousComptes() != null && !req.sousComptes().isEmpty(),
+                "au moins un sous-compte titres requis");
+        return typePersonne;
+    }
+
+    private String normalizeAndCheckFirstSignataireEmail(ReqContact first) {
+        String email = (first.email() == null ? "" : first.email().trim().toLowerCase());
+        ApiException.ensure(email.contains("@"),
+                "Le premier signataire doit avoir un e-mail valide.");
+        Long exists = jdbc.queryForObject(
+                "SELECT count(*) FROM users WHERE email = ?", Long.class, email);
+        ApiException.ensure(exists == 0, "un compte existe déjà avec cet e-mail");
+        ApiException.ensure(first.nom() != null && !first.nom().trim().isEmpty(),
+                "le nom du premier signataire est requis");
+        return email;
+    }
+
+    private static boolean hasPhone(ReqContact c) {
+        return (c.telephonePortable() != null && !c.telephonePortable().trim().isEmpty())
+                || (c.telephoneBureau() != null && !c.telephoneBureau().trim().isEmpty());
+    }
+
+    private static String resolveTelephone(ReqContact first, boolean firstHasPhone) {
+        if (!firstHasPhone) {
+            return null;
+        }
+        return (first.telephonePortable() != null && !first.telephonePortable().isBlank())
+                ? first.telephonePortable().trim()
+                : first.telephoneBureau().trim();
+    }
+
+    private void validateSignatairesAndSousComptes(CreateClientRequest req) {
+        for (ReqContact c : req.signataires()) {
+            ApiException.ensure(c.nom() != null && !c.nom().trim().isEmpty(),
+                    "le nom de chaque signataire est requis");
+        }
+        for (ReqSousCompte s : req.sousComptes()) {
+            ApiException.ensure(s.numero() != null && !s.numero().trim().isEmpty(),
+                    "le numéro de chaque sous-compte titres est requis");
+        }
+    }
+
+    @SuppressWarnings("java:S107")
+    private UUID insertNewClient(CreateClientRequest req, String typePersonne, String role, String categorie,
+                                 String typeCompte, String email, String nom, String prenom, String telephone,
+                                 String compteTitres, String compteEspeces, long solde,
+                                 String motDePasseInitial, UUID creatorId) {
+        String passwordHash = password.hash(motDePasseInitial);
+        UUID userId = jdbc.queryForObject(
+                "INSERT INTO users (email, password_hash, role, nom, prenom, compte_titres, "
+                        + "compte_especes, solde, categorie, type_compte, telephone, "
+                        + "must_change_password, initial_password_enc) "
+                        + "VALUES (?,?,?,?,?,?,?,?,?,?,?, TRUE, ?) RETURNING id",
+                UUID.class, email, passwordHash, role, nom, prenom, compteTitres, compteEspeces,
+                solde, categorie, typeCompte, telephone, cipher.encrypt(motDePasseInitial));
+
+        jdbc.update("INSERT INTO client_profiles (user_id, type_personne, raison_sociale, rccm, "
+                        + "compte_statut, created_by) VALUES (?,?,?,?, 'ACTIF', ?)",
+                userId, typePersonne, req.raisonSociale().trim(),
+                trimToNull(req.rccm()), creatorId);
+        return userId;
+    }
+
+    private void validateCategorie(String categorie) {
+        if (categorie != null) {
+            ApiException.ensure(CATEGORIE_QUALIFIE.equals(categorie) || CATEGORIE_NON_QUALIFIE.equals(categorie),
+                    "catégorie invalide (QUALIFIE ou NON_QUALIFIE)");
+        }
+    }
+
+    private void validateCompteStatut(String compteStatut) {
+        if (compteStatut != null) {
+            ApiException.ensure(STATUTS_VALIDES.contains(compteStatut),
+                    "statut invalide (ACTIF, BLOQUE, SUSPENDU ou CLOTURE)");
+        }
+    }
+
+    private void checkAccountsFree(UpdateClientRequest req, UUID id) {
         String compteTitres = trimToNull(req.compteTitres());
         if (compteTitres != null) {
             ensureAccountFree(compteTitres, id, "ce numéro de compte-titres est déjà utilisé");
@@ -422,30 +486,32 @@ public class ClientController {
         if (compteEspeces != null) {
             ensureAccountFree(compteEspeces, id, "ce numéro de compte espèces est déjà utilisé");
         }
+    }
 
-        List<ReqContact> sigs = req.signataires();
-        String nomEff = pm ? raisonSociale : null;
-        String prenomEff = null;
-        if (sigs != null) {
-            ApiException.ensure(!sigs.isEmpty(), "au moins un signataire requis");
-            for (ReqContact c : sigs) {
-                ApiException.ensure(trimToNull(c.nom()) != null, "le nom de chaque signataire est requis");
-            }
-            ReqContact f = sigs.get(0);
-            String fe = normalizeNewEmail(f.email(), id);
-            if (fe != null) {
-                email = fe;
-            }
-            String ft = trimToNull(f.telephonePortable());
-            if (ft == null) ft = trimToNull(f.telephoneBureau());
-            if (ft != null) telephone = ft;
-            if (!pm) {
-                nomEff = trimToNull(f.nom());
-                prenomEff = trimToNull(f.prenom());
-            }
+    private record SignataireOverride(String email, String telephone, String nom, String prenom) {}
+
+    private SignataireOverride resolveFirstSignataire(List<ReqContact> sigs, boolean pm, UUID id,
+                                                      String currentEmail, String currentTelephone) {
+        if (sigs == null) {
+            return new SignataireOverride(currentEmail, currentTelephone, null, null);
         }
+        ApiException.ensure(!sigs.isEmpty(), "au moins un signataire requis");
+        for (ReqContact c : sigs) {
+            ApiException.ensure(trimToNull(c.nom()) != null, "le nom de chaque signataire est requis");
+        }
+        ReqContact f = sigs.get(0);
+        String fe = normalizeNewEmail(f.email(), id);
+        String email = fe != null ? fe : currentEmail;
+        String ft = trimToNull(f.telephonePortable());
+        if (ft == null) ft = trimToNull(f.telephoneBureau());
+        String telephone = ft != null ? ft : currentTelephone;
+        if (pm) {
+            return new SignataireOverride(email, telephone, null, null);
+        }
+        return new SignataireOverride(email, telephone, trimToNull(f.nom()), trimToNull(f.prenom()));
+    }
 
-        List<ReqSousCompte> scs = req.sousComptes();
+    private void validateSousComptes(List<ReqSousCompte> scs) {
         if (scs != null) {
             ApiException.ensure(!scs.isEmpty(), "au moins un sous-compte titres requis");
             for (ReqSousCompte s : scs) {
@@ -453,8 +519,13 @@ public class ClientController {
                         "le numéro de chaque sous-compte titres est requis");
             }
         }
+    }
 
-        ensureProfileRow(id);
+    @SuppressWarnings("java:S107")
+    private void applyClientUpdate(UUID id, String raisonSociale, String rccm, String compteStatut,
+                                   String categorie, String typeCompte, String telephone, String email,
+                                   String usersStatut, String compteTitres, String compteEspeces,
+                                   String nomEff, String prenomEff) {
         jdbc.update("UPDATE client_profiles SET raison_sociale = COALESCE(?, raison_sociale), "
                         + "rccm = COALESCE(?, rccm), compte_statut = COALESCE(?, compte_statut) "
                         + "WHERE user_id = ?",
@@ -469,87 +540,7 @@ public class ClientController {
                         + "WHERE id = ?",
                 categorie, typeCompte, telephone, email, usersStatut, compteTitres, compteEspeces,
                 nomEff, prenomEff, id);
-
-        if (sigs != null) {
-            jdbc.update("DELETE FROM client_contacts WHERE user_id = ?", id);
-            for (int i = 0; i < sigs.size(); i++) {
-                ReqContact c = sigs.get(i);
-                jdbc.update("INSERT INTO client_contacts (user_id, type, nom, prenom, civilite, fonction, "
-                                + "telephone_portable, telephone_domicile, telephone_bureau, email, whatsapp, "
-                                + "piece_identite, numero_piece, date_validite_piece, lien_parente, ordre) "
-                                + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        id, c.type() != null ? c.type() : "TITULAIRE", c.nom().trim(),
-                        trimToNull(c.prenom()), c.civilite(), c.fonction(), c.telephonePortable(),
-                        c.telephoneDomicile(), c.telephoneBureau(), c.email(), c.whatsapp(),
-                        c.pieceIdentite(), c.numeroPiece(), c.dateValiditePiece(), c.lienParente(), i);
-            }
-        } else if (telephone != null || email != null) {
-            jdbc.update("UPDATE client_contacts SET telephone_portable = COALESCE(?, telephone_portable), "
-                            + "email = COALESCE(?, email) WHERE user_id = ? AND ordre = 0",
-                    telephone, email, id);
-        }
-
-        if (scs != null) {
-            jdbc.update("DELETE FROM sous_comptes_titres WHERE user_id = ?", id);
-            for (int i = 0; i < scs.size(); i++) {
-                ReqSousCompte s = scs.get(i);
-                LocalDate dateOuv;
-                try {
-                    dateOuv = s.dateOuverture() != null ? LocalDate.parse(s.dateOuverture()) : LocalDate.now();
-                } catch (RuntimeException e) {
-                    dateOuv = LocalDate.now();
-                }
-                jdbc.update("INSERT INTO sous_comptes_titres (user_id, numero, libelle, type, statut, "
-                                + "date_ouverture, positions_count, valeur_totale, observations, ordre) "
-                                + "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                        id, s.numero().trim(),
-                        (s.libelle() != null && !s.libelle().trim().isEmpty())
-                                ? s.libelle().trim() : "Compte de conservation",
-                        s.type() != null ? s.type() : "CONSERVATION",
-                        s.statut() != null ? s.statut() : "ACTIF", dateOuv,
-                        Math.max(0, s.positionsCount() == null ? 0 : s.positionsCount()),
-                        Math.max(0, s.valeurTotale() == null ? 0 : s.valeurTotale()),
-                        trimToNull(s.observations()), i);
-            }
-        }
-
-        ReqAdresse a = req.adresse();
-        if (a != null && a.rue() != null && !a.rue().trim().isEmpty()) {
-            String ville = a.ville() != null ? a.ville().trim() : "";
-            String pays = a.pays() != null ? a.pays().trim() : "Cameroun";
-            String kind = a.type() != null ? a.type() : ("CLIENT_PM".equals(role) ? "SIEGE" : "DOMICILE");
-            int updated = jdbc.update("UPDATE client_adresses SET type = ?, residence = ?, rue = ?, "
-                            + "code_postal = ?, ville = ?, pays = ? WHERE user_id = ? AND ordre = 0",
-                    kind, a.residence(), a.rue().trim(), a.codePostal(), ville, pays, id);
-            if (updated == 0) {
-                jdbc.update("INSERT INTO client_adresses (user_id, type, residence, rue, code_postal, "
-                                + "ville, pays, ordre) VALUES (?,?,?,?,?,?,?,0)",
-                        id, kind, a.residence(), a.rue().trim(), a.codePostal(), ville, pays);
-            }
-        }
-
-        audit.log(user.id().toString(), "MODIFICATION_CLIENT", AuditService.SUCCES, id.toString(), ip.value());
-        return loadDossiers(PROFILE_SELECT + " AND u.id = ?", id).stream().findFirst()
-                .orElseThrow(() -> new IllegalStateException("dossier introuvable après mise à jour"));
     }
-
-    @DeleteMapping("/{id}")
-    @Transactional
-    public ClientDossier deactivateClient(AuthUser user, ClientIp ip, @PathVariable UUID id) {
-        user.require(Permission.CLIENT_MANAGE);
-        String role = jdbc.query("SELECT role FROM users WHERE id = ? AND role IN " + CLIENT_ROLES,
-                rs -> rs.next() ? rs.getString(1) : null, id);
-        ApiException.ensure(role != null, "Client introuvable.");
-
-        ensureProfileRow(id);
-        jdbc.update("UPDATE client_profiles SET compte_statut = 'CLOTURE' WHERE user_id = ?", id);
-        jdbc.update("UPDATE users SET statut = 'SUSPENDU' WHERE id = ?", id);
-        audit.log(user.id().toString(), "DESACTIVATION_CLIENT", AuditService.SUCCES, id.toString(), ip.value());
-        return loadDossiers(PROFILE_SELECT + " AND u.id = ?", id).stream().findFirst()
-                .orElseThrow(() -> new IllegalStateException("dossier introuvable après désactivation"));
-    }
-
-    // ───────────────────────────── Helpers ──────────────────────────────────
 
     private String normalizeNewEmail(String raw, UUID excludeId) {
         String e = raw == null ? null : raw.trim().toLowerCase();
@@ -575,16 +566,8 @@ public class ClientController {
                 + "'ACTIF' FROM users WHERE id = ? ON CONFLICT (user_id) DO NOTHING", id);
     }
 
-    /**
-     * Genere un numero de compte au format "037 10001 NNNNNNNNNNN" (11 chiffres
-     * aleatoires), verifie unique en base parmi compte_titres/compte_especes.
-     * Utilise SecureRandom (et non ThreadLocalRandom) car un numero de compte
-     * bancaire est un identifiant sensible : sa predictibilite doit etre evitee
-     * meme si ce n'est pas, a proprement parler, un secret d'authentification
-     * (Sonar java:S2245).
-     */
     private String generateUniqueAccount(String... avoid) {
-        java.util.Set<String> taboo = java.util.Set.of(avoid);
+        Set<String> taboo = Set.of(avoid);
         for (int i = 0; i < 25; i++) {
             long n = SECURE_RANDOM.nextLong(100_000_000_000L);
             String candidate = String.format("037 10001 %011d", n);
@@ -601,7 +584,7 @@ public class ClientController {
 
     private List<ClientDossier> loadDossiers(String profileSql, Object... profileArgs) {
         List<Object[]> rows = jdbc.query(profileSql, (rs, n) -> new Object[]{
-                rs.getObject("user_id", UUID.class),
+                rs.getObject(COL_USER_ID, UUID.class),
                 rs.getString("type_personne"),
                 rs.getString("raison_sociale"),
                 rs.getString("rccm"),
@@ -626,51 +609,48 @@ public class ClientController {
 
         Map<UUID, List<AdresseDto>> adresses = new HashMap<>();
         namedJdbc.query("""
-                SELECT user_id, type, residence, rue, code_postal, ville, pays 
-                FROM client_adresses 
-                WHERE user_id IN (:userIds) 
-                ORDER BY user_id, ordre
-                """, new MapSqlParameterSource(params), rs -> {
-            adresses.computeIfAbsent(rs.getObject("user_id", UUID.class), k -> new ArrayList<>())
-                    .add(new AdresseDto(rs.getString("type"), rs.getString("residence"),
-                            rs.getString("rue"), rs.getString("code_postal"), rs.getString("ville"),
-                            rs.getString("pays")));
-        });
+        SELECT user_id, type, residence, rue, code_postal, ville, pays 
+        FROM client_adresses 
+        WHERE user_id IN (:userIds) 
+        ORDER BY user_id, ordre
+        """, new MapSqlParameterSource(params), (RowCallbackHandler) rs ->
+                adresses.computeIfAbsent(rs.getObject(COL_USER_ID, UUID.class), k -> new ArrayList<>())
+                        .add(new AdresseDto(rs.getString("type"), rs.getString("residence"),
+                                rs.getString("rue"), rs.getString("code_postal"), rs.getString("ville"),
+                                rs.getString("pays"))));
 
         Map<UUID, List<ContactDto>> contacts = new HashMap<>();
         namedJdbc.query("""
-                SELECT id, user_id, type, nom, prenom, civilite, fonction, telephone_portable, 
-                       telephone_domicile, telephone_bureau, email, whatsapp, piece_identite, 
-                       numero_piece, date_validite_piece, lien_parente 
-                FROM client_contacts 
-                WHERE user_id IN (:userIds) 
-                ORDER BY user_id, ordre
-                """, new MapSqlParameterSource(params), rs -> {
-            contacts.computeIfAbsent(rs.getObject("user_id", UUID.class), k -> new ArrayList<>())
-                    .add(new ContactDto(rs.getObject("id", UUID.class), rs.getString("type"),
-                            rs.getString("nom"), rs.getString("prenom"), rs.getString("civilite"),
-                            rs.getString("fonction"), rs.getString("telephone_portable"),
-                            rs.getString("telephone_domicile"), rs.getString("telephone_bureau"),
-                            rs.getString("email"), rs.getString("whatsapp"),
-                            rs.getString("piece_identite"), rs.getString("numero_piece"),
-                            rs.getString("date_validite_piece"), rs.getString("lien_parente")));
-        });
+        SELECT id, user_id, type, nom, prenom, civilite, fonction, telephone_portable, 
+               telephone_domicile, telephone_bureau, email, whatsapp, piece_identite, 
+               numero_piece, date_validite_piece, lien_parente 
+        FROM client_contacts 
+        WHERE user_id IN (:userIds) 
+        ORDER BY user_id, ordre
+        """, new MapSqlParameterSource(params), (RowCallbackHandler) rs ->
+                contacts.computeIfAbsent(rs.getObject(COL_USER_ID, UUID.class), k -> new ArrayList<>())
+                        .add(new ContactDto(rs.getObject("id", UUID.class), rs.getString("type"),
+                                rs.getString("nom"), rs.getString("prenom"), rs.getString("civilite"),
+                                rs.getString("fonction"), rs.getString("telephone_portable"),
+                                rs.getString("telephone_domicile"), rs.getString("telephone_bureau"),
+                                rs.getString("email"), rs.getString("whatsapp"),
+                                rs.getString("piece_identite"), rs.getString("numero_piece"),
+                                rs.getString("date_validite_piece"), rs.getString("lien_parente"))));
 
         Map<UUID, List<SousCompteDto>> sousComptes = new HashMap<>();
         namedJdbc.query("""
-                SELECT id, user_id, numero, libelle, type, statut, date_ouverture, 
-                       positions_count, valeur_totale, observations 
-                FROM sous_comptes_titres 
-                WHERE user_id IN (:userIds) 
-                ORDER BY user_id, ordre
-                """, new MapSqlParameterSource(params), rs -> {
-            sousComptes.computeIfAbsent(rs.getObject("user_id", UUID.class), k -> new ArrayList<>())
-                    .add(new SousCompteDto(rs.getObject("id", UUID.class), rs.getString("numero"),
-                            rs.getString("libelle"), rs.getString("type"), rs.getString("statut"),
-                            rs.getObject("date_ouverture", LocalDate.class),
-                            rs.getInt("positions_count"), rs.getLong("valeur_totale"),
-                            rs.getString("observations")));
-        });
+        SELECT id, user_id, numero, libelle, type, statut, date_ouverture, 
+               positions_count, valeur_totale, observations 
+        FROM sous_comptes_titres 
+        WHERE user_id IN (:userIds) 
+        ORDER BY user_id, ordre
+        """, new MapSqlParameterSource(params), (RowCallbackHandler) rs ->
+                sousComptes.computeIfAbsent(rs.getObject(COL_USER_ID, UUID.class), k -> new ArrayList<>())
+                        .add(new SousCompteDto(rs.getObject("id", UUID.class), rs.getString("numero"),
+                                rs.getString("libelle"), rs.getString("type"), rs.getString("statut"),
+                                rs.getObject("date_ouverture", LocalDate.class),
+                                rs.getInt("positions_count"), rs.getLong("valeur_totale"),
+                                rs.getString("observations"))));
 
         List<ClientDossier> result = new ArrayList<>(rows.size());
         for (Object[] r : rows) {
@@ -684,7 +664,7 @@ public class ClientController {
                     typeCompte != null ? typeCompte : "INDIVIDUEL",
                     (String) r[9],
                     (LocalDate) r[10],
-                    categorie != null ? categorie : "NON_QUALIFIE",
+                    categorie != null ? categorie : CATEGORIE_NON_QUALIFIE,
                     r[12] != null ? (String) r[12] : "",
                     solde != null ? solde : 0L,
                     adresses.getOrDefault(uid, List.of()),
@@ -696,16 +676,121 @@ public class ClientController {
         return result;
     }
 
+    private void insertAdresse(UUID userId, ReqAdresse a, boolean isPm) {
+        if (a == null || a.rue() == null || a.rue().trim().isEmpty()) return;
+        String defaultKind = isPm ? "SIEGE" : "DOMICILE";
+        jdbc.update("INSERT INTO client_adresses (user_id, type, residence, rue, code_postal, "
+                        + "ville, pays, ordre) VALUES (?,?,?,?,?,?,?,0)",
+                userId, a.type() != null ? a.type() : defaultKind, a.residence(),
+                a.rue().trim(), a.codePostal(),
+                a.ville() != null ? a.ville().trim() : "",
+                a.pays() != null ? a.pays().trim() : PAYS_DEFAUT);
+    }
+
+    private void insertOrUpdateAdresse(UUID userId, ReqAdresse a, boolean isPm) {
+        if (a == null || a.rue() == null || a.rue().trim().isEmpty()) return;
+        String ville = a.ville() != null ? a.ville().trim() : "";
+        String pays = a.pays() != null ? a.pays().trim() : PAYS_DEFAUT;
+        String defaultKind = isPm ? "SIEGE" : "DOMICILE";
+        String kind = a.type() != null ? a.type() : defaultKind;
+        int updated = jdbc.update("UPDATE client_adresses SET type = ?, residence = ?, rue = ?, "
+                        + "code_postal = ?, ville = ?, pays = ? WHERE user_id = ? AND ordre = 0",
+                kind, a.residence(), a.rue().trim(), a.codePostal(), ville, pays, userId);
+        if (updated == 0) {
+            jdbc.update("INSERT INTO client_adresses (user_id, type, residence, rue, code_postal, "
+                            + "ville, pays, ordre) VALUES (?,?,?,?,?,?,?,0)",
+                    userId, kind, a.residence(), a.rue().trim(), a.codePostal(), ville, pays);
+        }
+    }
+
+    private void insertSignataires(UUID userId, List<ReqContact> signataires) {
+        if (signataires == null) return;
+        for (int i = 0; i < signataires.size(); i++) {
+            ReqContact c = signataires.get(i);
+            jdbc.update("INSERT INTO client_contacts (user_id, type, nom, prenom, civilite, fonction, "
+                            + "telephone_portable, telephone_domicile, telephone_bureau, email, whatsapp, "
+                            + "piece_identite, numero_piece, date_validite_piece, lien_parente, ordre) "
+                            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    userId, c.type() != null ? c.type() : TYPE_TITULAIRE, c.nom().trim(),
+                    trimToNull(c.prenom()), c.civilite(), c.fonction(), c.telephonePortable(),
+                    c.telephoneDomicile(), c.telephoneBureau(), c.email(), c.whatsapp(),
+                    c.pieceIdentite(), c.numeroPiece(), c.dateValiditePiece(), c.lienParente(), i);
+        }
+    }
+
+    private void insertSousComptes(UUID userId, List<ReqSousCompte> sousComptes) {
+        if (sousComptes == null) return;
+        for (int i = 0; i < sousComptes.size(); i++) {
+            insertSousCompte(userId, sousComptes.get(i), i);
+        }
+    }
+
+    private void insertSousCompte(UUID userId, ReqSousCompte s, int ordre) {
+        LocalDate dateOuv = parseDateOuverture(s.dateOuverture());
+        String libelle = (s.libelle() != null && !s.libelle().trim().isEmpty())
+                ? s.libelle().trim() : LIBELLE_CONSERVATION_DEFAUT;
+        jdbc.update("INSERT INTO sous_comptes_titres (user_id, numero, libelle, type, statut, "
+                        + "date_ouverture, positions_count, valeur_totale, observations, ordre) "
+                        + "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                userId, s.numero().trim(), libelle,
+                s.type() != null ? s.type() : TYPE_CONSERVATION,
+                s.statut() != null ? s.statut() : STATUT_ACTIF, dateOuv,
+                Math.max(0, s.positionsCount() == null ? 0 : s.positionsCount()),
+                Math.max(0, s.valeurTotale() == null ? 0 : s.valeurTotale()),
+                trimToNull(s.observations()), ordre);
+    }
+
+    private static LocalDate parseDateOuverture(String raw) {
+        if (raw == null) {
+            return LocalDate.now();
+        }
+        try {
+            return LocalDate.parse(raw);
+        } catch (RuntimeException e) {
+            return LocalDate.now();
+        }
+    }
+
+    private void createJointSignatories(List<ReqContact> signataires, String role, UUID userId) {
+        for (int i = 1; i < signataires.size(); i++) {
+            ReqContact cs = signataires.get(i);
+            String csEmail = cs.email() == null ? "" : cs.email().trim().toLowerCase();
+            if (isEligibleForJointLogin(csEmail)) {
+                createJointSignatoryLogin(cs, csEmail, role, userId);
+            }
+        }
+    }
+
+    private boolean isEligibleForJointLogin(String csEmail) {
+        if (!csEmail.contains("@")) {
+            return false;
+        }
+        Long taken = jdbc.queryForObject("SELECT count(*) FROM users WHERE email = ?", Long.class, csEmail);
+        return taken == null || taken == 0;
+    }
+
+    private void createJointSignatoryLogin(ReqContact cs, String csEmail, String role, UUID userId) {
+        String csPwd = Tokens.generatePassword();
+        String csTel;
+        if (cs.telephonePortable() != null && !cs.telephonePortable().isBlank()) {
+            csTel = cs.telephonePortable().trim();
+        } else {
+            csTel = cs.telephoneBureau() != null ? cs.telephoneBureau().trim() : null;
+        }
+        String csNom = cs.nom().trim();
+        String csPrenom = cs.prenom() == null ? null : cs.prenom().trim();
+        jdbc.update("INSERT INTO users (email, password_hash, role, nom, prenom, telephone, "
+                        + "account_holder_id, must_change_password, initial_password_enc) "
+                        + "VALUES (?,?,?,?,?,?,?, TRUE, ?)",
+                csEmail, password.hash(csPwd), role, csNom, csPrenom, csTel, userId,
+                cipher.encrypt(csPwd));
+        String csNomComplet = csPrenom != null ? csNom + " " + csPrenom : csNom;
+        credentials.sendInitialPassword(csEmail, csTel, csNomComplet, csPwd, true);
+    }
+
     private static String trimToNull(String s) {
         if (s == null) return null;
         String t = s.trim();
         return t.isEmpty() ? null : t;
-    }
-
-    record UpdateClientRequest(String raisonSociale, String rccm, String categorie,
-                               String typeCompte, String statut, String telephone,
-                               String email, String compteTitres, String compteEspecesLie,
-                               ReqAdresse adresse, List<ReqContact> signataires,
-                               List<ReqSousCompte> sousComptes) {
     }
 }
