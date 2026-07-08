@@ -137,6 +137,10 @@ public class UserController {
                 trimToNull(req.compteTitres()), trimToNull(req.compteEspeces()),
                 cipher.encrypt(req.password()));
 
+        if (row == null) {
+            throw new IllegalStateException("échec de la création du compte");
+        }
+
         audit.log(creator.id().toString(), "CREATION_COMPTE", AuditService.SUCCES, email, ip.value());
         return ResponseEntity.status(HttpStatus.CREATED).body(row.toProfile());
     }
@@ -176,6 +180,10 @@ public class UserController {
         UserRow updated = jdbc.queryForObject(
                 SELECT_PREFIX + UserRow.COLUMNS + FROM_USERS_WHERE_ID,
                 UserRow.MAPPER, id);
+
+        if (updated == null) {
+            throw new IllegalStateException("compte introuvable après mise à jour");
+        }
 
         audit.log(admin.id().toString(), "MODIFICATION_COMPTE", AuditService.SUCCES, updated.email(), ip.value());
         return updated.toProfile();
