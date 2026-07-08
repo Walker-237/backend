@@ -320,54 +320,21 @@ public class ClientController {
         validateCategorie(categorie);
         String compteStatut = trimToNull(req.statut());
         validateCompteStatut(compteStatut);
-        String usersStatut = null;
-        if (compteStatut != null) {
-            usersStatut = STATUT_ACTIF.equals(compteStatut) ? STATUT_ACTIF : STATUT_SUSPENDU;
-        }
 
-        String email = normalizeNewEmail(req.email(), id);
-        String telephone = trimToNull(req.telephone());
         String raisonSociale = trimToNull(req.raisonSociale());
         String rccm = trimToNull(req.rccm());
         String typeCompte = trimToNull(req.typeCompte());
-
         checkAccountsFree(req, id);
 
-        List<ReqContact> sigs = req.signataires();
-        String nomEff = pm ? raisonSociale : null;
-        String prenomEff = null;
-        SignataireOverride ov = resolveFirstSignataire(sigs, pm, id, email, telephone);
-        email = ov.email();
-        telephone = ov.telephone();
-        if (!pm && ov.nom() != null) {
-            nomEff = ov.nom();
-            prenomEff = ov.prenom();
-        }
+        ClientUpdateFields f = resolveUpdateFields(req, id, pm, compteStatut, raisonSociale);
+        validateSousComptes(req.sousComptes());
 
-        List<ReqSousCompte> scs = req.sousComptes();
-        validateSousComptes(scs);
+        applyClientUpdate(id, raisonSociale, rccm, compteStatut, categorie, typeCompte, f.telephone(),
+                f.email(), f.usersStatut(), trimToNull(req.compteTitres()), trimToNull(req.compteEspecesLie()),
+                f.nomEff(), f.prenomEff());
 
-        applyClientUpdate(id, raisonSociale, rccm, compteStatut, categorie, typeCompte, telephone,
-                email, usersStatut, req.compteTitres() != null ? trimToNull(req.compteTitres()) : null,
-                req.compteEspecesLie() != null ? trimToNull(req.compteEspecesLie()) : null, nomEff, prenomEff);
-
-        if (sigs != null) {
-            jdbc.update("DELETE FROM client_contacts WHERE user_id = ?", id);
-            insertSignataires(id, sigs);
-        } else if (telephone != null || email != null) {
-            jdbc.update("UPDATE client_contacts SET telephone_portable = COALESCE(?, telephone_portable), "
-                            + "email = COALESCE(?, email) WHERE user_id = ? AND ordre = 0",
-                    telephone, email, id);
-        }
-        if (scs != null) {
-            jdbc.update("DELETE FROM sous_comptes_titres WHERE user_id = ?", id);
-            insertSousComptes(id, scs);
-        }
-
-        ReqAdresse a = req.adresse();
-        if (a != null && a.rue() != null && !a.rue().trim().isEmpty()) {
-            insertOrUpdateAdresse(id, a, pm);
-        }
+        persistRelatedEntities(id, pm, req.signataires(), req.sousComptes(), f.telephone(), f.email(),
+                req.adresse());
 
         audit.log(user.id().toString(), "MODIFICATION_CLIENT", AuditService.SUCCES, id.toString(), ip.value());
         return loadDossiers(PROFILE_SELECT + AND_USER_ID, id).stream().findFirst()
@@ -391,6 +358,50 @@ public class ClientController {
     }
 
     // ───────────────────────────── Helpers ──────────────────────────────────
+
+    private record ClientUpdateFields(String usersStatut, String email, String telephone,
+                                      String nomEff, String prenomEff) {}
+
+    private ClientUpdateFields resolveUpdateFields(UpdateClientRequest req, UUID id, boolean pm,
+                                                   String compteStatut, String raisonSociale) {
+        String usersStatut = null;
+        if (compteStatut != null) {
+            usersStatut = STATUT_ACTIF.equals(compteStatut) ? STATUT_ACTIF : STATUT_SUSPENDU;
+        }
+        String email = normalizeNewEmail(req.email(), id);
+        String telephone = trimToNull(req.telephone());
+        String nomEff = pm ? raisonSociale : null;
+        String prenomEff = null;
+
+        SignataireOverride ov = resolveFirstSignataire(req.signataires(), pm, id, email, telephone);
+        email = ov.email();
+        telephone = ov.telephone();
+        if (!pm && ov.nom() != null) {
+            nomEff = ov.nom();
+            prenomEff = ov.prenom();
+        }
+        return new ClientUpdateFields(usersStatut, email, telephone, nomEff, prenomEff);
+    }
+
+    @SuppressWarnings("java:S107")
+    private void persistRelatedEntities(UUID id, boolean pm, List<ReqContact> sigs, List<ReqSousCompte> scs,
+                                        String telephone, String email, ReqAdresse adresse) {
+        if (sigs != null) {
+            jdbc.update("DELETE FROM client_contacts WHERE user_id = ?", id);
+            insertSignataires(id, sigs);
+        } else if (telephone != null || email != null) {
+            jdbc.update("UPDATE client_contacts SET telephone_portable = COALESCE(?, telephone_portable), "
+                            + "email = COALESCE(?, email) WHERE user_id = ? AND ordre = 0",
+                    telephone, email, id);
+        }
+        if (scs != null) {
+            jdbc.update("DELETE FROM sous_comptes_titres WHERE user_id = ?", id);
+            insertSousComptes(id, scs);
+        }
+        if (adresse != null && adresse.rue() != null && !adresse.rue().trim().isEmpty()) {
+            insertOrUpdateAdresse(id, adresse, pm);
+        }
+    }
 
     private String validateCreateRequest(CreateClientRequest req) {
         String typePersonne = req.type() == null ? "" : req.type().trim().toUpperCase();
@@ -609,11 +620,11 @@ public class ClientController {
 
         Map<UUID, List<AdresseDto>> adresses = new HashMap<>();
         namedJdbc.query("""
-        SELECT user_id, type, residence, rue, code_postal, ville, pays 
-        FROM client_adresses 
-        WHERE user_id IN (:userIds) 
-        ORDER BY user_id, ordre
-        """, new MapSqlParameterSource(params), (RowCallbackHandler) rs ->
+                SELECT user_id, type, residence, rue, code_postal, ville, pays 
+                FROM client_adresses 
+                WHERE user_id IN (:userIds) 
+                ORDER BY user_id, ordre
+                """, new MapSqlParameterSource(params), (RowCallbackHandler) rs ->
                 adresses.computeIfAbsent(rs.getObject(COL_USER_ID, UUID.class), k -> new ArrayList<>())
                         .add(new AdresseDto(rs.getString("type"), rs.getString("residence"),
                                 rs.getString("rue"), rs.getString("code_postal"), rs.getString("ville"),
@@ -621,13 +632,13 @@ public class ClientController {
 
         Map<UUID, List<ContactDto>> contacts = new HashMap<>();
         namedJdbc.query("""
-        SELECT id, user_id, type, nom, prenom, civilite, fonction, telephone_portable, 
-               telephone_domicile, telephone_bureau, email, whatsapp, piece_identite, 
-               numero_piece, date_validite_piece, lien_parente 
-        FROM client_contacts 
-        WHERE user_id IN (:userIds) 
-        ORDER BY user_id, ordre
-        """, new MapSqlParameterSource(params), (RowCallbackHandler) rs ->
+                SELECT id, user_id, type, nom, prenom, civilite, fonction, telephone_portable, 
+                       telephone_domicile, telephone_bureau, email, whatsapp, piece_identite, 
+                       numero_piece, date_validite_piece, lien_parente 
+                FROM client_contacts 
+                WHERE user_id IN (:userIds) 
+                ORDER BY user_id, ordre
+                """, new MapSqlParameterSource(params), (RowCallbackHandler) rs ->
                 contacts.computeIfAbsent(rs.getObject(COL_USER_ID, UUID.class), k -> new ArrayList<>())
                         .add(new ContactDto(rs.getObject("id", UUID.class), rs.getString("type"),
                                 rs.getString("nom"), rs.getString("prenom"), rs.getString("civilite"),
@@ -639,12 +650,12 @@ public class ClientController {
 
         Map<UUID, List<SousCompteDto>> sousComptes = new HashMap<>();
         namedJdbc.query("""
-        SELECT id, user_id, numero, libelle, type, statut, date_ouverture, 
-               positions_count, valeur_totale, observations 
-        FROM sous_comptes_titres 
-        WHERE user_id IN (:userIds) 
-        ORDER BY user_id, ordre
-        """, new MapSqlParameterSource(params), (RowCallbackHandler) rs ->
+                SELECT id, user_id, numero, libelle, type, statut, date_ouverture, 
+                       positions_count, valeur_totale, observations 
+                FROM sous_comptes_titres 
+                WHERE user_id IN (:userIds) 
+                ORDER BY user_id, ordre
+                """, new MapSqlParameterSource(params), (RowCallbackHandler) rs ->
                 sousComptes.computeIfAbsent(rs.getObject(COL_USER_ID, UUID.class), k -> new ArrayList<>())
                         .add(new SousCompteDto(rs.getObject("id", UUID.class), rs.getString("numero"),
                                 rs.getString("libelle"), rs.getString("type"), rs.getString("statut"),
