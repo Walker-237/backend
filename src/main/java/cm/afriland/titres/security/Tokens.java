@@ -35,7 +35,8 @@ public final class Tokens {
     public static String generateOtp(int longueur) {
         int n = Math.max(4, Math.min(8, longueur));
         int bound = (int) Math.pow(10, n);
-        return String.format("%0" + n + "d", RNG.nextInt(bound));
+        String digits = Integer.toString(RNG.nextInt(bound));
+        return "0".repeat(n - digits.length()) + digits;
     }
 
     /**

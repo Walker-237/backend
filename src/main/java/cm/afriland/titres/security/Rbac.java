@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,7 +36,8 @@ public class Rbac {
             "CLIENT_PP", "CLIENT_PM", ROLE_AGENT, ROLE_SUPERVISEUR, ROLE_ADMIN);
 
     /** Matrice RBAC en memoire — initialisee aux valeurs par defaut. */
-    private static volatile Map<String, Set<Permission>> matrix = defaultMatrix();
+    private static final AtomicReference<Map<String, Set<Permission>>> MATRIX =
+            new AtomicReference<>(defaultMatrix());
 
     private final JdbcTemplate jdbc;
 
@@ -93,19 +95,19 @@ public class Rbac {
     }
 
     private static void updateMatrix(Map<String, Set<Permission>> m) {
-        matrix = m;
+        MATRIX.set(m);
     }
 
     /** Indique si un role detient une permission donnee (lecture memoire). */
     public static boolean roleHasPermission(String role, Permission perm) {
-        Set<Permission> perms = matrix.get(role);
+        Set<Permission> perms = MATRIX.get().get(role);
         return perms != null && perms.contains(perm);
     }
 
     /** Capture la matrice courante : role -> liste triee des noms de permissions. */
     public static Map<String, List<String>> matrixSnapshot() {
         Map<String, List<String>> snapshot = new TreeMap<>();
-        for (Map.Entry<String, Set<Permission>> e : matrix.entrySet()) {
+        for (Map.Entry<String, Set<Permission>> e : MATRIX.get().entrySet()) {
             List<String> names = new ArrayList<>();
             for (Permission p : e.getValue()) {
                 names.add(p.name());
