@@ -37,6 +37,8 @@ public class AccountBalanceController {
     private static final long PING_CACHE_MS = 15_000L;
 
     private static final String ACTION_CONSULTATION_SOLDE_AIF = "CONSULTATION_SOLDE_AIF";
+    private static final String SEGMENT_PREFIX = "Segment ";
+    private static final String INVALIDE_SUFFIX = " invalide.";
 
     private final AifClient aif;
     private final AuditService audit;
@@ -176,11 +178,10 @@ public class AccountBalanceController {
     }
 
     private static void validateSegment(String label, String value) {
-        ApiException.ensure(value != null, "Segment " + label + " invalide.");
-        ApiException.ensure(value.length() >= 1 && value.length() <= 20,
-                "Segment " + label + " invalide.");
-        ApiException.ensure(value.matches("[A-Za-z0-9._-]+"),
-                "Segment " + label + " invalide.");
+        String message = SEGMENT_PREFIX + label + INVALIDE_SUFFIX;
+        ApiException.ensure(value != null, message);
+        ApiException.ensure(value.length() >= 1 && value.length() <= 20, message);
+        ApiException.ensure(value.matches("[A-Za-z0-9._-]+"), message);
     }
 
     private static List<AccountBalance> parseList(String json) {
