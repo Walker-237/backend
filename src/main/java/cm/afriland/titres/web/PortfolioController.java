@@ -170,55 +170,11 @@ public class PortfolioController {
         List<ImportError> errors = new ArrayList<>();
 
         for (ImportRow row : req.rows()) {
-            try {
-                // 1. Resoudre l'emission (par ID fourni ou par ISIN)
-                UUID emId = resolveEmissionId(row);
-                if (emId == null) {
-                    errors.add(new ImportError(row.isin(), row.clientNom(),
-                            "Emission introuvable : " + row.isin()));
-                    continue;
-                }
-
-                // 2. Resoudre le client (par ID, sous-compte ou compte_titres)
-                UUID clientId = resolveClientId(row);
-                if (clientId == null) {
-                    errors.add(new ImportError(row.isin(), row.clientNom(),
-                            "Client introuvable (compte : " + row.numeroCompte() + ")"));
-                    continue;
-                }
-
-                // 3. Donnees de l'ordre synthetique
-                int volume = (int) Math.max(1L, row.volume());
-                long valNom = getValeurNominale(emId);
-                long montant = row.montantAdjuge() > 0
-                        ? row.montantAdjuge()
-                        : (long) volume * valNom;
-                if (montant <= 0) montant = valNom;
-
-                String compteTitres = (row.numeroCompte() != null && !row.numeroCompte().isBlank())
-                        ? row.numeroCompte()
-                        : "—";
-                String compteEspeces = getCompteEspeces(clientId);
-                String reference = "IMP-" + row.isin().substring(0, Math.min(6, row.isin().length()))
-                        + "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8).toUpperCase();
-
-                // 4. Insertion de l'ordre en TOTALEMENT_RETENU
-                jdbc.update(
-                        "INSERT INTO orders "
-                                + "(reference, emission_id, client_id, isin, volume, montant, "
-                                + " taux_soumis, status, compte_especes, compte_titres, canal, "
-                                + " montant_adjuge, taux_adjuge, volume_alloue) "
-                                + "VALUES (?, ?, ?, ?, ?, ?, ?, 'TOTALEMENT_RETENU', ?, ?, 'GUICHET', ?, ?, ?)",
-                        reference, emId, clientId, row.isin(),
-                        volume, montant, row.tauxNominal(),
-                        compteEspeces, compteTitres,
-                        montant, row.tauxNominal(), volume);
-
+            ImportError error = importRow(row);
+            if (error != null) {
+                errors.add(error);
+            } else {
                 imported++;
-
-            } catch (Exception e) {
-                errors.add(new ImportError(row.isin(), row.clientNom(),
-                        e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
             }
         }
 
@@ -226,6 +182,57 @@ public class PortfolioController {
                 imported + " position(s) importee(s)", ip.value());
 
         return new ImportResult(imported, errors);
+    }
+
+    /** Traite une ligne d'import. Renvoie {@code null} en cas de succes, ou l'erreur associee. */
+    private ImportError importRow(ImportRow row) {
+        try {
+            // 1. Resoudre l'emission (par ID fourni ou par ISIN)
+            UUID emId = resolveEmissionId(row);
+            if (emId == null) {
+                return new ImportError(row.isin(), row.clientNom(), "Emission introuvable : " + row.isin());
+            }
+
+            // 2. Resoudre le client (par ID, sous-compte ou compte_titres)
+            UUID clientId = resolveClientId(row);
+            if (clientId == null) {
+                return new ImportError(row.isin(), row.clientNom(),
+                        "Client introuvable (compte : " + row.numeroCompte() + ")");
+            }
+
+            insertSyntheticOrder(row, emId, clientId);
+            return null;
+        } catch (Exception e) {
+            return new ImportError(row.isin(), row.clientNom(),
+                    e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+        }
+    }
+
+    private void insertSyntheticOrder(ImportRow row, UUID emId, UUID clientId) {
+        // 3. Donnees de l'ordre synthetique
+        int volume = (int) Math.max(1L, row.volume());
+        long valNom = getValeurNominale(emId);
+        long montant = row.montantAdjuge() > 0 ? row.montantAdjuge() : volume * valNom;
+        if (montant <= 0) montant = valNom;
+
+        String compteTitres = (row.numeroCompte() != null && !row.numeroCompte().isBlank())
+                ? row.numeroCompte()
+                : "—";
+        String compteEspeces = getCompteEspeces(clientId);
+        String reference = "IMP-" + row.isin().substring(0, Math.min(6, row.isin().length()))
+                + "-" + UUID.randomUUID().toString().replace("-", "").substring(0, 8).toUpperCase();
+
+        // 4. Insertion de l'ordre en TOTALEMENT_RETENU
+        jdbc.update(
+                "INSERT INTO orders "
+                        + "(reference, emission_id, client_id, isin, volume, montant, "
+                        + " taux_soumis, status, compte_especes, compte_titres, canal, "
+                        + " montant_adjuge, taux_adjuge, volume_alloue) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, 'TOTALEMENT_RETENU', ?, ?, 'GUICHET', ?, ?, ?)",
+                reference, emId, clientId, row.isin(),
+                volume, montant, row.tauxNominal(),
+                compteEspeces, compteTitres,
+                montant, row.tauxNominal(), volume);
     }
 
     // ── Helpers resolvers ────────────────────────────────────────────────────
@@ -236,7 +243,7 @@ public class PortfolioController {
             try {
                 UUID id = UUID.fromString(row.emissionId());
                 return jdbc.query("SELECT id FROM emissions WHERE id = ?",
-                        (rs, n) -> rs.getObject("id", UUID.class), id)
+                                (rs, n) -> rs.getObject("id", UUID.class), id)
                         .stream().findFirst().orElse(null);
             } catch (IllegalArgumentException ignored) {
                 // pas un UUID valide, on tente par ISIN
@@ -244,7 +251,7 @@ public class PortfolioController {
         }
         // Repli : recherche par ISIN
         return jdbc.query("SELECT id FROM emissions WHERE isin = ?",
-                (rs, n) -> rs.getObject("id", UUID.class), row.isin())
+                        (rs, n) -> rs.getObject("id", UUID.class), row.isin())
                 .stream().findFirst().orElse(null);
     }
 
@@ -254,7 +261,7 @@ public class PortfolioController {
             try {
                 UUID id = UUID.fromString(row.clientId());
                 return jdbc.query("SELECT id FROM users WHERE id = ?",
-                        (rs, n) -> rs.getObject("id", UUID.class), id)
+                                (rs, n) -> rs.getObject("id", UUID.class), id)
                         .stream().findFirst().orElse(null);
             } catch (IllegalArgumentException ignored) {
                 // pas un UUID valide
@@ -263,16 +270,16 @@ public class PortfolioController {
         // Repli 1 : sous-compte titres
         if (row.numeroCompte() != null && !row.numeroCompte().isBlank()) {
             UUID found = jdbc.query(
-                    "SELECT user_id FROM sous_comptes_titres WHERE numero = ? LIMIT 1",
-                    (rs, n) -> rs.getObject("user_id", UUID.class), row.numeroCompte())
+                            "SELECT user_id FROM sous_comptes_titres WHERE numero = ? LIMIT 1",
+                            (rs, n) -> rs.getObject("user_id", UUID.class), row.numeroCompte())
                     .stream().findFirst().orElse(null);
             if (found != null) return found;
 
             // Repli 2 : compte_titres direct sur l'utilisateur
             found = jdbc.query(
-                    "SELECT id FROM users WHERE compte_titres = ? "
-                            + "AND role IN ('CLIENT_PP','CLIENT_PM') LIMIT 1",
-                    (rs, n) -> rs.getObject("id", UUID.class), row.numeroCompte())
+                            "SELECT id FROM users WHERE compte_titres = ? "
+                                    + "AND role IN ('CLIENT_PP','CLIENT_PM') LIMIT 1",
+                            (rs, n) -> rs.getObject("id", UUID.class), row.numeroCompte())
                     .stream().findFirst().orElse(null);
             if (found != null) return found;
         }
@@ -281,13 +288,13 @@ public class PortfolioController {
 
     private String getCompteEspeces(UUID clientId) {
         return jdbc.query("SELECT compte_especes FROM users WHERE id = ?",
-                (rs, n) -> rs.getString("compte_especes"), clientId)
+                        (rs, n) -> rs.getString("compte_especes"), clientId)
                 .stream().findFirst().filter(s -> s != null && !s.isBlank()).orElse("");
     }
 
     private long getValeurNominale(UUID emissionId) {
         return jdbc.query("SELECT valeur_nominale_unitaire FROM emissions WHERE id = ?",
-                (rs, n) -> rs.getLong("valeur_nominale_unitaire"), emissionId)
+                        (rs, n) -> rs.getLong("valeur_nominale_unitaire"), emissionId)
                 .stream().findFirst().orElse(1_000_000L);
     }
 }
