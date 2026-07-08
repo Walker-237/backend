@@ -44,6 +44,9 @@ public class SeedRunner implements ApplicationRunner {
 
     private static final Logger log = LoggerFactory.getLogger(SeedRunner.class);
 
+    private static final String ROLE_CLIENT_PP = "CLIENT_PP";
+    private static final String NOM_TANDJA = "TANDJA";
+
     private final JdbcTemplate jdbc;
     private final PasswordService password;
     private final AppProperties props;
@@ -101,7 +104,7 @@ public class SeedRunner implements ApplicationRunner {
         // Le telephone des clients alimente l'indice de destination de l'OTP
         // (ecran de verification) et la supervision back-office.
         Object[][] seed = {
-                {"jean.mballa@example.cm", "CLIENT_PP", "MBALLA", "Jean Paul",
+                {"jean.mballa@example.cm", ROLE_CLIENT_PP, "MBALLA", "Jean Paul",
                         "037 10001 00012345678", "037 10001 12345678901", 45_250_000L,
                         "NON_QUALIFIE", "INDIVIDUEL", "+237 699 123 678"},
                 {"alucam@example.cm", "CLIENT_PM", "ALUCAM SA", null,
@@ -139,7 +142,7 @@ public class SeedRunner implements ApplicationRunner {
                         + "compte_especes, solde, categorie, type_compte, telephone) "
                         + "VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
                 UUID.class,
-                "joint.titulaire@example.cm", hash, "CLIENT_PP", "TANDJA", "Amadou",
+                "joint.titulaire@example.cm", hash, ROLE_CLIENT_PP, NOM_TANDJA, "Amadou",
                 "037 10001 00099887766", "037 10001 99887766554", 25_000_000L,
                 "NON_QUALIFIE", "JOINT", "+237 690 111 222");
 
@@ -147,7 +150,7 @@ public class SeedRunner implements ApplicationRunner {
         jdbc.update(
                 "INSERT INTO users (email, password_hash, role, nom, prenom, telephone, account_holder_id) "
                         + "VALUES (?,?,?,?,?,?,?)",
-                "joint.cosignataire@example.cm", hash, "CLIENT_PP", "TANDJA", "Fatima",
+                "joint.cosignataire@example.cm", hash, ROLE_CLIENT_PP, NOM_TANDJA, "Fatima",
                 "+237 690 333 444", primaryId);
 
         // Dossier client (pour l'affichage back-office) + 1 sous-compte + signataires.
@@ -159,10 +162,10 @@ public class SeedRunner implements ApplicationRunner {
                 LocalDate.now(), 0, 0L, 0);
         jdbc.update("INSERT INTO client_contacts (user_id, type, nom, prenom, email, telephone_portable, ordre) "
                         + "VALUES (?, 'TITULAIRE', ?, ?, ?, ?, 0)",
-                primaryId, "TANDJA", "Amadou", "joint.titulaire@example.cm", "+237 690 111 222");
+                primaryId, NOM_TANDJA, "Amadou", "joint.titulaire@example.cm", "+237 690 111 222");
         jdbc.update("INSERT INTO client_contacts (user_id, type, nom, prenom, email, telephone_portable, ordre) "
                         + "VALUES (?, 'TITULAIRE', ?, ?, ?, ?, 1)",
-                primaryId, "TANDJA", "Fatima", "joint.cosignataire@example.cm", "+237 690 333 444");
+                primaryId, NOM_TANDJA, "Fatima", "joint.cosignataire@example.cm", "+237 690 333 444");
     }
 
     /**
@@ -179,28 +182,36 @@ public class SeedRunner implements ApplicationRunner {
         LocalDate today = LocalDate.now();
         OffsetDateTime now = OffsetDateTime.now();
 
-        insertPublishedEmission("BTA-CMR-DEMO", "CM0000DEMO01", "BTA Cameroun 13 semaines (démo)",
-                "BTA", "CMR", today, today.plusDays(91), today.plusDays(2),
-                1_000_000L, 5_000_000_000L, 0.0, 1_000_000L, null, "TAUX", agentId, supId, now);
+        insertPublishedEmission(new EmissionSeed("BTA-CMR-DEMO", "CM0000DEMO01",
+                        "BTA Cameroun 13 semaines (démo)", "BTA", "CMR", today, today.plusDays(91),
+                        today.plusDays(2), 1_000_000L, 5_000_000_000L, 0.0, 1_000_000L, null, "TAUX"),
+                agentId, supId, now);
 
-        insertPublishedEmission("OTA-GAB-DEMO", "GA0000DEMO02", "OTA Gabon 4 ans 7,50% (démo)",
-                "OTA", "GAB", today, today.plusYears(4), today.plusDays(2),
-                10_000L, 10_000_000_000L, 7.5, 1_000_000L, "ANNUEL", "PRIX", agentId, supId, now);
+        insertPublishedEmission(new EmissionSeed("OTA-GAB-DEMO", "GA0000DEMO02",
+                        "OTA Gabon 4 ans 7,50% (démo)", "OTA", "GAB", today, today.plusYears(4),
+                        today.plusDays(2), 10_000L, 10_000_000_000L, 7.5, 1_000_000L, "ANNUEL", "PRIX"),
+                agentId, supId, now);
     }
 
-    private void insertPublishedEmission(String code, String isin, String libelle, String nature,
-                                         String pays, LocalDate dateEmission, LocalDate dateEcheance, LocalDate dateReglement,
-                                         long vnu, long montantGlobal, double taux, long montantMin, String freqCoupon,
-                                         String mode, UUID createdBy, UUID validatedBy, OffsetDateTime now) {
-        int duree = (int) ChronoUnit.DAYS.between(dateEmission, dateEcheance);
+    /** Regroupe les champs statiques d'une emission de demonstration. */
+    private record EmissionSeed(
+            String code, String isin, String libelle, String nature, String pays,
+            LocalDate dateEmission, LocalDate dateEcheance, LocalDate dateReglement,
+            long vnu, long montantGlobal, double taux, long montantMin,
+            String freqCoupon, String mode) {
+    }
+
+    private void insertPublishedEmission(EmissionSeed e, UUID createdBy, UUID validatedBy, OffsetDateTime now) {
+        int duree = (int) ChronoUnit.DAYS.between(e.dateEmission(), e.dateEcheance());
         jdbc.update("INSERT INTO emissions (code, isin, libelle, nature, pays_code, date_emission, "
                         + "ouverture_souscription, fermeture_souscription, date_echeance, date_reglement, "
                         + "duree_jours, valeur_nominale_unitaire, montant_global, taux_nominal, "
                         + "montant_minimum, frequence_coupon, mode_adjudication, status, created_by, "
                         + "validated_by, date_validation, observation) "
                         + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'PUBLIE', ?,?,?, 'NOUVELLE EMISSION')",
-                code, isin, libelle, nature, pays, dateEmission,
-                now, now.plusDays(30), dateEcheance, dateReglement, duree,
-                vnu, montantGlobal, taux, montantMin, freqCoupon, mode, createdBy, validatedBy, now);
+                e.code(), e.isin(), e.libelle(), e.nature(), e.pays(), e.dateEmission(),
+                now, now.plusDays(30), e.dateEcheance(), e.dateReglement(), duree,
+                e.vnu(), e.montantGlobal(), e.taux(), e.montantMin(), e.freqCoupon(), e.mode(),
+                createdBy, validatedBy, now);
     }
 }
