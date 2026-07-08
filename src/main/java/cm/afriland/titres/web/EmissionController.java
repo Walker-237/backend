@@ -52,7 +52,6 @@ public class EmissionController {
     private static final String STATUS_BROUILLON = "BROUILLON";
     private static final String STATUS_PUBLIE = "PUBLIE";
     private static final String STATUS_CLOTURE = "CLOTURE";
-    private static final String STATUS_ARCHIVE = "ARCHIVE";
 
     private static final String TD_RIGHT = "<td style=\"text-align:right;\">";
     private static final String TD_CLOSE = "</td></tr>";
